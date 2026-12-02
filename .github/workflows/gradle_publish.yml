@@ -18,6 +18,11 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v3
+        with:
+          java-version: '17'
+          distribution: 'temurin'
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
@@ -54,6 +59,11 @@ jobs:
       matrix: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
       fail-fast: false
     steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v3
+        with:
+          java-version: '17'
+          distribution: 'temurin'
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -62,7 +72,7 @@ jobs:
           echo "Publishing ${{ matrix.project }}"
           VERSION=$(./gradlew --quiet :${{ matrix.project }}:printVersion)
           if [ "${{ github.event_name }}" = "push" ]; then
-            ./gradlew :${{ matrix.project }}:publish -PbuildType="dev"
+            ./gradlew :${{ matrix.project }}:publish -PbuildType="dev" -PpublishProject="${{ matrix.project }}"
           else
             ./gradlew :${{ matrix.project }}:publish
           fi
