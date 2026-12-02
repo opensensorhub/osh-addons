@@ -23,7 +23,11 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.sensorhub.api.common.SensorHubException;
 import org.sensorhub.impl.sensor.AbstractSensorModule;
@@ -46,6 +50,8 @@ public class NavDriver extends AbstractSensorModule<NavConfig>
 	NavaidOutput navaidOutput;
 
     INavDatabase navDB;
+    volatile String loadedDbPath;
+    ScheduledExecutorService reloadCheckTimer;
     boolean enableAirports = true;
     boolean enableNavaids = true;
     boolean enableWaypoints = false;
@@ -111,10 +117,46 @@ public class NavDriver extends AbstractSensorModule<NavConfig>
 	protected void doStart() throws SensorHubException
 	{
 	    this.navDB = INavDatabase.getInstance(getParentHub());
+	    loadAllEntries();
+
+	    // the nav DB module can switch to a new file (e.g. new AIRAC cycle) while
+	    // we are running, so check for it periodically and publish entries again
+	    if (config.reloadCheckPeriod > 0)
+	    {
+	        reloadCheckTimer = Executors.newSingleThreadScheduledExecutor(r -> {
+	            var t = new Thread(r, "NavDriverReloadCheck-" + getLocalID());
+	            t.setDaemon(true);
+	            return t;
+	        });
+	        reloadCheckTimer.scheduleWithFixedDelay(this::checkNavDbChanged,
+	            config.reloadCheckPeriod, config.reloadCheckPeriod, TimeUnit.SECONDS);
+	    }
+    }
+
+
+	private synchronized void loadAllEntries()
+	{
+	    this.loadedDbPath = navDB.getDbPath();
+	    getLogger().info("Publishing entries from nav DB {} (AIRAC date {})", loadedDbPath, navDB.getAiracDate());
 	    loadAirports();
 	    loadNavaids();
 	    loadWaypoints();
-    }
+	}
+
+
+	protected void checkNavDbChanged()
+	{
+	    // catch everything so the scheduled task keeps running
+	    try
+	    {
+	        if (navDB.isReady() && !Objects.equals(navDB.getDbPath(), loadedDbPath))
+	            loadAllEntries();
+	    }
+	    catch (Exception e)
+	    {
+	        getLogger().error("Error publishing entries from new nav DB", e);
+	    }
+	}
 
 	
     private void loadAirports()
@@ -208,7 +250,11 @@ public class NavDriver extends AbstractSensorModule<NavConfig>
 	@Override
 	protected void doStop() throws SensorHubException
 	{
-	    
+	    if (reloadCheckTimer != null)
+	    {
+	        reloadCheckTimer.shutdownNow();
+	        reloadCheckTimer = null;
+	    }
     }
 
 
