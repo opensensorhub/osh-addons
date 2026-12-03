@@ -457,7 +457,7 @@ public class TestOshAuthenticator
         var pwd = users.get("alice").getPassword();
         assertFalse(OshAuthenticator.passwordMatches(pwd, new char[0]));
 
-        // a random value, not the empty password of an OAuth user
+        // a random value for each user
         assertTrue(pwd.length() >= 32);
         authenticator().user("bob", tokenWithRoles("bob", "osh_admin"));
         assertNotEquals(pwd, users.get("bob").getPassword());

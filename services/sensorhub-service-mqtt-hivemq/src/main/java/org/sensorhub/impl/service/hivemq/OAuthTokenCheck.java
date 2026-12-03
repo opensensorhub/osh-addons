@@ -24,7 +24,7 @@ import org.sensorhub.impl.security.oauth.OAuthUser;
 /**
  * <p>
  * The calls to the OAuth module (sensorhub-security-oauth). Only this class
- * and {@link TokenUser} use the classes of the OAuth module, so that the MQTT
+ * uses the classes of the OAuth module, so that the MQTT
  * server also starts on a node that does not have this module. The Java VM
  * loads this class at the first token login. If the OAuth module is not on
  * the node, each method then gives a {@link LinkageError}.
@@ -89,14 +89,5 @@ final class OAuthTokenCheck
     static boolean isTokenLoginUser(IUserInfo user)
     {
         return user instanceof OAuthUser;
-    }
-
-
-    /**
-     * @return the user that the MQTT server puts in the OSH user registry
-     */
-    static IUserInfo newTokenUser(IUserInfo tokenUser)
-    {
-        return new TokenUser(tokenUser);
     }
 }
