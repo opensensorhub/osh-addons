@@ -17,10 +17,8 @@ package org.sensorhub.impl.service.hivemq;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
-import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.UUID;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -78,8 +76,6 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     // locks for the changes of owner and the work that depends on the owner
     final Object[] clientLocks = new Object[64];
     volatile WebSocketProxyServlet webSocketProxy;
-    volatile TokenExpiryMonitor tokenExpiryMonitor;
-    volatile OshAuthenticator authenticator;
     Logger log;
     
     
@@ -93,7 +89,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     
     
     // true when the login check and the topic checks are in place. HiveMQ
-    // accepts all clients if the extension did not start.
+    // accepts all clients if the extension did not start. The server sets it
+    // to false when it stops.
     volatile boolean started;
 
 
@@ -102,12 +99,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     {
         // set authenticator to validate credentials on CONNECT
         // token logins are disconnected when the token expires
-        tokenExpiryMonitor = new TokenExpiryMonitor(
-            (task, delayMs) -> Services.extensionExecutorService().schedule(task, delayMs, TimeUnit.MILLISECONDS),
-            this::disconnectExpiredClient, Clock.systemUTC(), log);
         var oshAuth = new OshAuthenticator(this);
-        oshAuth.expiryMonitor = tokenExpiryMonitor;
-        authenticator = oshAuth;
+        oshAuth.disconnectExpiredClient = this::disconnectExpiredClient;
         Services.securityRegistry().setAuthenticatorProvider(authProviderInput -> {
             return oshAuth;
         });
@@ -150,10 +143,11 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
                     @Override
                     public void onAuthenticationSuccessful(AuthenticationSuccessfulInput authenticationSuccessfulInput)
                     {
-                        // this connection now owns the subscriptions of the client ID
-                        var connId = connectionStarted(authenticationSuccessfulInput.getClientInformation().getClientId());
-                        authenticationSuccessfulInput.getConnectionInformation()
-                            .getConnectionAttributeStore().putAsString(CONN_PROP, connId);
+                        // this connection now owns the subscriptions of the client ID.
+                        // The authenticator gave the connection its ID
+                        var connId = authenticationSuccessfulInput.getConnectionInformation()
+                            .getConnectionAttributeStore().getAsString(CONN_PROP).orElseThrow();
+                        connectionStarted(authenticationSuccessfulInput.getClientInformation().getClientId(), connId);
                     }
 
                     @Override
@@ -161,13 +155,6 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
                     {
                         var clientId = disconnectEventInput.getClientInformation().getClientId();
                         log.debug("Client {} disconnected", clientId);
-                        
-                        // cancel the token expiry timer of this connection only, and
-                        // remove its token user if this was the last connection of the user
-                        var connId = disconnectEventInput.getConnectionInformation()
-                            .getConnectionAttributeStore().getAsString(OshAuthenticator.TOKEN_CONN_PROP).orElse(null);
-                        tokenExpiryMonitor.onDisconnect(connId);
-                        oshAuth.releaseTokenUser(connId);
                         
                         connectionClosed(clientId, disconnectEventInput.getConnectionInformation()
                             .getConnectionAttributeStore().getAsString(CONN_PROP).orElse(null));
@@ -229,16 +216,14 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     /**
      * A client logged in: its connection now owns the subscriptions of the
      * client ID
-     * @return the ID of the connection
+     * @param connId the ID that the authenticator gave to the connection
      */
-    String connectionStarted(String clientId)
+    void connectionStarted(String clientId, String connId)
     {
-        var connId = UUID.randomUUID().toString();
         synchronized (clientLock(clientId))
         {
             clientConns.put(clientId, connId);
         }
-        return connId;
     }
 
 
@@ -372,7 +357,27 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
 
 
-    void disconnectExpiredClient(String clientId)
+    /**
+     * The token of a connection expired: close the connection. The OAuth
+     * module calls this method at the expiry time of the token.
+     * Nothing is done if the connection is not the connection of the client
+     * ID now: it closed, or the client connected again with the same client
+     * ID (for example with a new token). The server closes by client ID, so
+     * it must not close this later connection.
+     * @param connId ID of the connection that logged in with the token
+     */
+    void disconnectExpiredClient(String clientId, String connId)
+    {
+        if (!started || !connId.equals(clientConns.get(clientId)))
+            return;
+
+        log.debug("Token of client {} expired: disconnecting", clientId);
+        disconnectBrokerClient(clientId);
+    }
+
+
+    /** Close the connection of a client in HiveMQ, with the reason that its token expired */
+    void disconnectBrokerClient(String clientId)
     {
         Services.clientService()
             .disconnectClient(clientId, false, DisconnectReasonCode.NOT_AUTHORIZED, "The access token expired")
@@ -382,27 +387,6 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
                 else if (!Boolean.TRUE.equals(found))
                     log.debug("Client {} with an expired token is not connected", clientId);
             });
-    }
-    
-    
-    /**
-     * Remove the users that token logins added to the OSH user registry.
-     * They must not stay when the server stops.
-     */
-    void removeTokenUsers()
-    {
-        var oshAuth = authenticator;
-        if (oshAuth == null)
-            return;
-        
-        try
-        {
-            oshAuth.removeTokenUsers();
-        }
-        catch (RuntimeException e)
-        {
-            log.error("Cannot remove the token users from the OSH users", e);
-        }
     }
     
     
@@ -531,10 +515,6 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     @Override
     public void extensionStop(ExtensionStopInput extensionStopInput, ExtensionStopOutput extensionStopOutput)
     {
-        if (tokenExpiryMonitor != null)
-            tokenExpiryMonitor.stop();
-        removeTokenUsers();
-        
         // stop websocket proxy if enabled
         if (webSocketProxy != null)
         {

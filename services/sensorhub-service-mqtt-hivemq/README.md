@@ -134,7 +134,7 @@ If the OAuth module cannot check tokens (the module is not on the node, it is no
 
 #### Mode 3: tokens and passwords
 
-Do the steps of mode 2, but in step 7 set **Allow Password Login** (`allowPasswordLogin`) to on. Then a client can log in with a token (as in mode 2) or with the user name and password of an OSH user (as in mode 1). The log shows a warning when the server starts, because the server accepts two types of login.
+Do the steps of mode 2, but in step 7 set **Allow Password Login** (`allowPasswordLogin`) to on. Then a client can log in with a token (as in mode 2) or with the user name and password of an OSH user (as in mode 1). The server first asks the OAuth module if the password is a valid token. If it is not, the server checks it as the password of the OSH user. The log shows a warning when the server starts, because the server accepts two types of login.
 
 #### Mode 4: no login
 
@@ -166,7 +166,7 @@ The client gets the answer `Bad user name or password` for each refused login. L
 - Mode 2, and the client sent a password that is not a token. Use a token, or use mode 3.
 - The token expired. Get a new token. Keycloak tokens are valid for a short time (frequently 5 to 15 minutes).
 - The user name is not the user name in the token. The server reads it from the claim that the user ID field of the OAuth module gives.
-- The OAuth module is not on the node, is not started, or has no JSON Web Key Set Endpoint. If the jar of the module is not on the node (or is older than 1.1.0), the log shows an error when the MQTT server starts and at each token login.
+- The OAuth module is not on the node, is not started, or has no JSON Web Key Set Endpoint. If the jar of the module is not on the node (or is older than 1.1.0), the log shows an error when the MQTT server starts and at the first login.
 - **Token Issuer** is not exactly the `iss` value of the token. A different host name, port or `http`/`https` is sufficient to fail.
 - The token does not have the audience that **Token Audience** gives, or **Token Audience** is empty. The OAuth module refuses all tokens when this field is empty.
 - The token has no expiry time (`exp`), or **Token Issuer** is empty.
@@ -226,7 +226,14 @@ The OAuth module needs an HTTP server module on the node. It reads the token set
 
 #### How the server checks a token
 
-The OAuth module checks the signature (RS256, RS384, RS512, ES256, ES384 or ES512), the issuer, the audience and the expiry time (`exp`), as for an HTTP bearer token. A token without an expiry time is refused. The MQTT server then checks that the MQTT user name is equal to the user ID of the token, and that the token has an expiry time (`exp`). If the password is a token and one check fails, the server refuses the connection. It does not try the token as a password.
+The MQTT server does not look into the password to find out if it is a token. When token login is on, it gives each password to the OAuth module.
+
+The OAuth module checks the signature (RS256, RS384, RS512, ES256, ES384 or ES512), the issuer, the audience and the expiry time (`exp`), as for an HTTP bearer token. A token without an expiry time is refused. For a valid token, the OAuth module gives the OSH user of the token to the MQTT server (see Token users and roles). The MQTT server then checks that the MQTT user name is equal to the ID of this user. If it is not, the server refuses the connection.
+
+If the OAuth module does not accept the password as a token:
+
+- Mode 2: the server refuses the connection.
+- Mode 3: the server checks the password as the password of the OSH user. A token that the OAuth module refused (for example an expired token) is then a wrong password.
 
 If the server cannot get the public keys (the issuer is down, or it refuses too many requests), it refuses all token logins. Each refusal adds an error of the OAuth module to the log. Other refusals are logged at debug level only.
 
@@ -234,15 +241,15 @@ The connection gets the user name as its OSH user, also when OSH access control 
 
 #### Token users and roles
 
-With OSH access control on, subscribe and publish look up the user in the OSH users. So the server adds the user of a valid token to the OSH users when the client connects (`autoAddUser` of the OAuth module). The user has the same type as the user that the OAuth module adds for an HTTP login.
+With OSH access control on, subscribe and publish look up the user in the OSH users. So the OAuth module adds the user of a valid token to the OSH users when it checks the token (its `autoAddUser` setting). The MQTT server adds no users and removes no users. The user has the same type as the user that the OAuth module adds for an HTTP login.
 
 - The user gets the roles of the token, read from the roles claim (`userRolesField`), and the role `anon`. HTTP and MQTT use the same settings, so the roles are the same on the two protocols.
 - A role of the token gives permissions only if OSH has a role with the same name. Make an OSH role for each Keycloak realm role that you use, with the permissions that it must give. For example, make the OSH role `osh_operator` for the Keycloak realm role `osh_operator`. The server ignores the other roles of the token (for example `offline_access`).
-- Each new login of the user replaces the roles with the roles of the new token.
-- The server removes the user from the OSH users when the last connection that logged in with a token for this user closes. When the MQTT server stops, it removes all the users that it added. The users are not saved in the OSH config.
-- If `autoAddUser` is off, the server adds no users. It refuses a token login if the user is not in OSH.
+- Each new token of the user replaces the roles with the roles of the new token. This is a token of an MQTT login or the bearer token of an HTTP request: the two add the same user.
+- The OAuth module removes the user from the OSH users when the last token of the user expires. The user stays when its connection closes before this time, and when the MQTT server stops. The users are not saved in the OSH config.
+- If `autoAddUser` is off, the OAuth module adds no users. The server refuses a token login if the user is not in OSH.
 
-A user that the server did not add stays as it is, and the server does not remove it. This is a user in the OSH config or a user that the OAuth module added for an HTTP login. A token login for this user gets the roles that the user has in OSH. For a user of an HTTP login, these are the roles of its HTTP token, read with the same settings.
+A user that tokens did not add stays as it is, and it is not removed. This is a user in the OSH config, or a user that the OAuth module added for a browser login (the login page of the issuer). A token login for this user gets the roles that the user has in OSH. For the user of a browser login, these are the roles of its last HTTP login, read with the same settings.
 
 The server refuses a token for the user name `anonymous`. Connections without a user name use this user.
 
@@ -252,16 +259,16 @@ Known limits:
 
 - The request for the public keys has a time limit of 2 seconds in the OAuth module. If the issuer does not answer in this time, the login is refused.
 - If the roles of a user change at the issuer, open connections keep the old roles until the client connects again with a new token.
-- The Admin UI cannot change the permissions of a user that the server added.
-- A user that the server added cannot get permissions on a resource that it makes. If the roles of the user do not give all permissions (`*`), a publication that makes a resource (for example a system) makes the resource, but the log shows `Internal error handling PUBLISH message` with a `ClassCastException`. The user then has only the permissions of its roles on the new resource. A publication of observations is not affected. The cause is in the OSH core.
-- The basic security realm of OSH cannot write its permissions file (`user_permissions.json`) while the OSH users contain a user that the server added. This is the time when a token client is connected. The cause is in the OSH core. Users that the OAuth module adds give the same error. The realm writes the file in two cases:
-  - A permission of a user changes. The CS API gives a user permissions on a resource that the user makes, if the user does not have them. A user with all permissions (`*`) gets none. The request of the user then fails with the status 500. The file is complete again after the next change, when no token client is connected.
-  - The node stops. The node saves the state of the realm before it stops the MQTT server, so the clients are still connected. To prevent the error, stop the MQTT server module before you stop the node.
+- The Admin UI cannot change the permissions of a user that a token added.
+- A user that a token added cannot get permissions on a resource that it makes. If the roles of the user do not give all permissions (`*`), a publication that makes a resource (for example a system) makes the resource, but the log shows `Internal error handling PUBLISH message` with a `ClassCastException`. The user then has only the permissions of its roles on the new resource. A publication of observations is not affected. The cause is in the OSH core.
+- The basic security realm of OSH cannot write its permissions file (`user_permissions.json`) while the OSH users contain a user that a token added. This is the time until the last token of the user expires. The cause is in the OSH core. Users that the OAuth module adds give the same error. The realm writes the file in two cases:
+  - A permission of a user changes. The CS API gives a user permissions on a resource that the user makes, if the user does not have them. A user with all permissions (`*`) gets none. The request of the user then fails with the status 500. The file is complete again after the next change, when the OSH users contain no such user.
+  - The node stops while the token of a user is not expired.
 - After this error, the log shows a `ClassCastException` for `OAuthUser` (at node stop, with `State could not be saved for module`), and the file is not complete. If the node starts with this file, the log shows `Cannot load state` for the realm. The users and roles of the OSH config are not changed. Permissions that were set in the Admin UI and not saved in the config are lost.
 
 #### Token expiry
 
-When the token of a connection expires, the server closes the connection. An MQTT 5 client gets a DISCONNECT with the reason code `Not authorized` (0x87). An MQTT 3.1.1 client sees only that the connection closes.
+When the token of a connection expires, the server closes the connection. The OAuth module has the timer, and tells the MQTT server at the expiry time. An MQTT 5 client gets a DISCONNECT with the reason code `Not authorized` (0x87). An MQTT 3.1.1 client sees only that the connection closes.
 
 To keep its data, the client must:
 
@@ -272,6 +279,6 @@ To keep its data, the client must:
 Known limits:
 
 - The client cannot send a new token on an open connection (MQTT 5 re-authentication).
-- The server reads the expiry time when the client connects. If the user or the token is revoked at the issuer before that time, the connection stays open until the token expires.
+- The OAuth module reads the expiry time when the client connects. If the user or the token is revoked at the issuer before that time, the connection stays open until the token expires.
 
 Connections that use a password or no credentials have no expiry.

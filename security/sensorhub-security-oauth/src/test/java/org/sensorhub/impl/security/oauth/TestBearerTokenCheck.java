@@ -24,7 +24,12 @@ import java.security.interfaces.ECPrivateKey;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -144,9 +149,18 @@ public class TestBearerTokenCheck
     }
 
 
+    /* an authenticator on a node without access control: the token check adds no user */
     static OAuthAuthenticator authenticator(OAuthClientConfig config)
     {
-        return new OAuthAuthenticator(config, "http://localhost", false, null,
+        var users = new TestUsers();
+        users.accessControl = false;
+        return authenticator(config, users);
+    }
+
+
+    static OAuthAuthenticator authenticator(OAuthClientConfig config, TestUsers users)
+    {
+        return new OAuthAuthenticator(config, "http://localhost", false, users.securityManager(),
             LoggerFactory.getLogger(TestBearerTokenCheck.class));
     }
 
@@ -181,11 +195,92 @@ public class TestBearerTokenCheck
         var module = new OAuthClient();
 
         // the module is not started
-        assertNull(OAuthTokenValidator.validateToken(module, token));
+        assertNull(OAuthTokenValidator.validateToken(module, token, null));
 
         module.authenticator = authenticator(config());
-        assertEquals("alice", OAuthTokenValidator.validateToken(module, token).getId());
-        assertNull(OAuthTokenValidator.validateToken(module, sign(claims("alice"), otherKeys)));
+        assertEquals("alice", OAuthTokenValidator.validateToken(module, token, () -> {}).getId());
+        assertNull(OAuthTokenValidator.validateToken(module, sign(claims("alice"), otherKeys), () -> {}));
+    }
+
+
+    @Test
+    public void testExpiryTaskOfAcceptedToken()
+    {
+        // a timer that keeps the tasks: the test reads the delay and runs the task
+        var delays = new ArrayList<Long>();
+        var tasks = new ArrayList<Runnable>();
+        var now = Instant.parse("2026-11-10T12:00:00Z");
+        var auth = authenticator(config());
+        auth.expiryMonitor = new TokenExpiryMonitor((task, delayMs) -> {
+            tasks.add(task);
+            delays.add(delayMs);
+        }, Clock.fixed(now, ZoneOffset.UTC), LoggerFactory.getLogger(TestBearerTokenCheck.class));
+
+        // the caller gives the task that closes its connection
+        var closed = new ArrayList<String>();
+        var expiry = Instant.now().plusSeconds(300).truncatedTo(ChronoUnit.SECONDS);
+        var token = sign(claims("alice").withExpiresAt(expiry), realmKeys);
+        assertEquals("alice", auth.validateToken(token, () -> closed.add("connection of alice")).getId());
+        assertEquals(List.of(Duration.between(now, expiry).toMillis()), delays);
+        assertTrue(closed.isEmpty());
+
+        tasks.get(0).run();
+        assertEquals(List.of("connection of alice"), closed);
+
+        // a refused token has no task
+        assertNull(auth.validateToken(sign(claims("alice"), otherKeys), () -> closed.add("refused")));
+        assertNull(auth.validateToken("not-a-token", () -> closed.add("refused")));
+        assertEquals(1, tasks.size());
+
+        // the check without a task
+        assertEquals("alice", auth.validateToken(token).getId());
+        assertEquals(1, tasks.size());
+    }
+
+
+    @Test
+    public void testValidTokenAddsUserUntilItsExpiry()
+    {
+        // a timer that keeps the tasks: the test reads the delay
+        var delays = new ArrayList<Long>();
+        var now = Instant.parse("2026-11-10T12:00:00Z");
+        var users = new TestUsers();
+        var auth = authenticator(config(), users);
+        auth.expiryMonitor = new TokenExpiryMonitor((task, delayMs) -> delays.add(delayMs),
+            Clock.fixed(now, ZoneOffset.UTC), LoggerFactory.getLogger(TestBearerTokenCheck.class));
+
+        var token = claims("alice").withExpiresAt(Instant.now().plusSeconds(300))
+            .withClaim("realm_access", Map.of("roles", List.of("osh_operator")));
+        var user = auth.validateToken(sign(token, realmKeys));
+        assertEquals("alice", user.getId());
+        assertSame(user, users.get("alice"));
+        assertEquals(List.of("anon", "osh_operator"), List.copyOf(users.get("alice").getRoles()));
+        assertTrue(users.get("alice").getAllowList().isEmpty());
+        assertEquals(1, delays.size());
+
+        // a refused token adds no user
+        assertNull(auth.validateToken(sign(claims("bob"), otherKeys)));
+        assertNull(auth.validateToken(sign(claims("bob").withExpiresAt(Instant.now().minusSeconds(60)), realmKeys)));
+        assertEquals(List.of("alice"), List.copyOf(users.keySet()));
+        assertEquals(1, delays.size());
+    }
+
+
+    @Test
+    public void testTokenOfUnknownUserWithAutoAddOff()
+    {
+        var config = config();
+        config.autoAddUser = false;
+        var users = new TestUsers();
+        var auth = authenticator(config, users);
+        var closed = new ArrayList<String>();
+        assertNull(auth.validateToken(sign(claims("alice"), realmKeys), () -> closed.add("alice")));
+        assertTrue(users.isEmpty());
+
+        // a user of the node logs in with its token, and keeps its roles
+        var local = TestUsers.localUser("alice", "secret", "osh_viewer");
+        users.put("alice", local);
+        assertSame(local, auth.validateToken(sign(claims("alice"), realmKeys)));
     }
 
 

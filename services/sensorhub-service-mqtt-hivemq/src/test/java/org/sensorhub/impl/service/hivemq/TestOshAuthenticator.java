@@ -20,18 +20,12 @@ import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import org.junit.BeforeClass;
 import org.junit.Test;
-import org.sensorhub.api.security.IPermissionPath;
 import org.sensorhub.api.security.ISecurityManager;
-import org.sensorhub.api.security.IUserInfo;
 import org.sensorhub.impl.security.oauth.OAuthUser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,11 +46,15 @@ public class TestOshAuthenticator
     static final Logger LOG = LoggerFactory.getLogger(TestOshAuthenticator.class);
 
     final List<String> passwordChecks = new ArrayList<>();
-    final Map<String, IUserInfo> users = new ConcurrentHashMap<>();
+    final List<String> tokenChecks = new ArrayList<>();
 
-    // the autoAddUser setting of the OAuth module
-    boolean autoAddUser = true;
-    boolean registryStopped;
+    // the expiry tasks that the server gave to the OAuth module with the tokens
+    // that it accepted, and the users whose task ran
+    final List<Runnable> oauthTasks = new ArrayList<>();
+    final List<String> closedConnections = new ArrayList<>();
+
+    // false: the user of a valid token is not an OSH user (autoAddUser of the OAuth module is off)
+    boolean tokenUserKnown = true;
 
 
     @BeforeClass
@@ -86,7 +84,8 @@ public class TestOshAuthenticator
 
 
     /* authenticator without a security manager: access control on, one user with a password.
-       The token check of the OAuth module is replaced by a check with the test keys. */
+       The token check of the OAuth module is replaced by a check with the test keys. The
+       OAuth module also adds and removes the users of the tokens: see its tests. */
     class TestAuthenticator extends OshAuthenticator
     {
         boolean accessControl = true;
@@ -98,30 +97,22 @@ public class TestOshAuthenticator
             this.oauthModule = oauthModule;
         }
 
+        /* the OAuth module keeps the expiry task of a token that it accepts:
+           the test runs the tasks when it wants */
         @Override
-        OAuthUser checkToken(String token)
+        OAuthUser checkToken(String token, Runnable onExpiry)
         {
-            return oauthModule ? checkTestToken(token) : null;
-        }
-
-        @Override
-        boolean autoAddUser()
-        {
-            return autoAddUser;
+            tokenChecks.add(token);
+            var user = oauthModule && tokenUserKnown ? checkTestToken(token) : null;
+            if (user != null)
+                oauthTasks.add(onExpiry);
+            return user;
         }
 
         @Override
         boolean isAccessControlEnabled()
         {
             return accessControl;
-        }
-
-        @Override
-        Map<String, IUserInfo> userRegistry()
-        {
-            if (registryStopped)
-                throw new IllegalStateException("No IUserRegistry implementation registered");
-            return users;
         }
 
         @Override
@@ -134,8 +125,7 @@ public class TestOshAuthenticator
         /* the user of the login, or null if refused */
         String user(String userID, String pwd)
         {
-            var login = authenticate(userID, pwd);
-            return login != null ? login.user : null;
+            return authenticate(userID, pwd, () -> closedConnections.add("connection of " + userID));
         }
     }
 
@@ -228,263 +218,6 @@ public class TestOshAuthenticator
     }
 
 
-    /* a user that the operator added to OSH */
-    static IUserInfo localUser(String userID, String password, String... roles)
-    {
-        return new IUserInfo() {
-            public String getId() { return userID; }
-            public String getName() { return userID; }
-            public String getDescription() { return null; }
-            public String getPassword() { return password; }
-            public Collection<String> getRoles() { return List.of(roles); }
-            public Map<String, Object> getAttributes() { return Map.of(); }
-            public Collection<IPermissionPath> getAllowList() { return List.of(); }
-            public Collection<IPermissionPath> getDenyList() { return List.of(); }
-        };
-    }
-
-
-    @Test
-    public void testTokenRolesBecomeOshRoles()
-    {
-        assertEquals("alice", authenticator().user("alice", tokenWithRoles("alice", "osh_operator", "mqtt_sub")));
-        var user = users.get("alice");
-        assertEquals("alice", user.getId());
-        assertEquals(List.of("anon", "osh_operator", "mqtt_sub"), List.copyOf(user.getRoles()));
-        assertTrue(user.getAllowList().isEmpty());
-    }
-
-
-    @Test
-    public void testTokenWithoutRolesGetsAnonRole()
-    {
-        assertEquals("alice", authenticator().user("alice", token("alice")));
-        assertEquals(List.of("anon"), List.copyOf(users.get("alice").getRoles()));
-
-        // a roles claim that is not a list of names
-        assertEquals("bob", authenticator().user("bob", tokenWithClaim("bob", "realm_access", "osh_admin")));
-        assertEquals(List.of("anon"), List.copyOf(users.get("bob").getRoles()));
-        assertEquals("carol", authenticator().user("carol", tokenWithClaim("carol", "realm_access", Map.of("roles", "osh_admin"))));
-        assertEquals(List.of("anon"), List.copyOf(users.get("carol").getRoles()));
-    }
-
-
-    @Test
-    public void testNewTokenUpdatesRoles()
-    {
-        var auth = authenticator();
-        auth.user("alice", tokenWithRoles("alice", "osh_admin"));
-        auth.user("alice", tokenWithRoles("alice", "osh_viewer"));
-        assertEquals(List.of("anon", "osh_viewer"), List.copyOf(users.get("alice").getRoles()));
-    }
-
-
-    @Test
-    public void testLocalUserKeepsItsRoles()
-    {
-        // a token must not change a user that the operator added to OSH
-        var local = localUser("alice", PASSWORD, "osh_viewer");
-        users.put("alice", local);
-        assertEquals("alice", authenticator().user("alice", tokenWithRoles("alice", "osh_admin")));
-        assertSame(local, users.get("alice"));
-
-        // also if the user has no password
-        var noPwd = localUser("bob", "", "osh_viewer");
-        users.put("bob", noPwd);
-        assertEquals("bob", authenticator().user("bob", tokenWithRoles("bob", "osh_admin")));
-        assertSame(noPwd, users.get("bob"));
-    }
-
-
-    @Test
-    public void testTokenForAnonymousIsRefused()
-    {
-        // connections without a user name get the anonymous user
-        var token = tokenWithRoles(ISecurityManager.ANONYMOUS_USER, "osh_admin");
-        assertNull(authenticator().user(ISecurityManager.ANONYMOUS_USER, token));
-        assertTrue(users.isEmpty());
-
-        var anon = localUser(ISecurityManager.ANONYMOUS_USER, "", "anon");
-        users.put(ISecurityManager.ANONYMOUS_USER, anon);
-        assertNull(authenticator().user(ISecurityManager.ANONYMOUS_USER, token));
-        assertSame(anon, users.get(ISecurityManager.ANONYMOUS_USER));
-    }
-
-
-    @Test
-    public void testUnknownUserWithAutoAddOff()
-    {
-        autoAddUser = false;
-        var auth = authenticator();
-        assertNull(auth.user("alice", tokenWithRoles("alice", "osh_admin")));
-        assertTrue(users.isEmpty());
-
-        // a user that the OAuth module added before the setting was off is not a user of OSH
-        users.put("alice", new OAuthUser("alice", List.of("osh_admin")));
-        assertNull(auth.user("alice", tokenWithRoles("alice", "osh_admin")));
-
-        // a user of OSH logs in and keeps its OSH roles
-        var local = localUser("alice", PASSWORD, "osh_viewer");
-        users.put("alice", local);
-        assertEquals("alice", auth.user("alice", tokenWithRoles("alice", "osh_admin")));
-        assertSame(local, users.get("alice"));
-    }
-
-
-    @Test
-    public void testRefusedTokenAddsNoUser()
-    {
-        var expired = token("alice", ISSUER, AUDIENCE, Instant.now().minusSeconds(60), realmKeys);
-        assertNull(authenticator().user("alice", expired));
-        assertNull(authenticator().user("bob", tokenWithRoles("alice", "osh_admin")));
-        assertTrue(users.isEmpty());
-    }
-
-
-    @Test
-    public void testTokenUserStaysWhileConnected()
-    {
-        // The handlers look up the user after the CONNECT: at subscribe and publish, at the
-        // subscription restore after a handler restart, and for each message of a wildcard subscription.
-        var auth = authenticator();
-        auth.user("alice", tokenWithRoles("alice", "osh_operator"));
-        auth.user("bob", tokenWithRoles("bob", "osh_viewer"));
-        assertEquals(List.of("anon", "osh_operator"), List.copyOf(users.get("alice").getRoles()));
-        assertEquals(List.of("anon", "osh_viewer"), List.copyOf(users.get("bob").getRoles()));
-    }
-
-
-    @Test
-    public void testTokenUserRemovedAtLastDisconnect()
-    {
-        var auth = authenticator();
-        var conn1 = auth.authenticate("alice", tokenWithRoles("alice", "osh_operator")).connId;
-        var conn2 = auth.authenticate("alice", tokenWithRoles("alice", "osh_viewer")).connId;
-        var bobConn = auth.authenticate("bob", tokenWithRoles("bob", "osh_viewer")).connId;
-        assertNotNull(conn1);
-        assertNotEquals(conn1, conn2);
-
-        // the first connection closes, also if its client connected again before (same client ID)
-        auth.releaseTokenUser(conn1);
-        assertEquals(List.of("anon", "osh_viewer"), List.copyOf(users.get("alice").getRoles()));
-
-        // a second disconnect event of the same connection changes nothing
-        auth.releaseTokenUser(conn1);
-        auth.releaseTokenUser(null);
-        auth.releaseTokenUser("unknown");
-        assertTrue(users.containsKey("alice"));
-
-        // the last connection closes
-        auth.releaseTokenUser(conn2);
-        assertFalse(users.containsKey("alice"));
-        assertTrue(users.containsKey("bob"));
-
-        auth.releaseTokenUser(bobConn);
-        assertTrue(users.isEmpty());
-
-        // a new login adds the user again
-        var conn3 = auth.authenticate("alice", tokenWithRoles("alice", "osh_admin")).connId;
-        assertEquals(List.of("anon", "osh_admin"), List.copyOf(users.get("alice").getRoles()));
-        auth.releaseTokenUser(conn3);
-        assertTrue(users.isEmpty());
-    }
-
-
-    @Test
-    public void testLocalUserIsNotRemoved()
-    {
-        // a user of OSH that logs in with a token
-        var auth = authenticator();
-        var local = localUser("alice", PASSWORD, "osh_viewer");
-        users.put("alice", local);
-        auth.releaseTokenUser(auth.authenticate("alice", tokenWithRoles("alice", "osh_admin")).connId);
-        assertSame(local, users.get("alice"));
-
-        // another module replaced the token user while the client was connected
-        var conn = auth.authenticate("bob", tokenWithRoles("bob", "osh_admin")).connId;
-        var replaced = localUser("bob", "", "osh_viewer");
-        users.put("bob", replaced);
-        auth.releaseTokenUser(conn);
-        assertSame(replaced, users.get("bob"));
-
-        // the same with autoAddUser off
-        autoAddUser = false;
-        auth = authenticator();
-        auth.releaseTokenUser(auth.authenticate("alice", tokenWithRoles("alice", "osh_admin")).connId);
-        assertSame(local, users.get("alice"));
-    }
-
-
-    @Test
-    public void testStopAfterTheUserRegistryStopped()
-    {
-        var auth = authenticator();
-        var conn = auth.authenticate("alice", tokenWithRoles("alice", "osh_operator")).connId;
-        auth.authenticate("bob", tokenWithRoles("bob", "osh_viewer"));
-
-        // the node stops: the user registry stops before the MQTT server
-        registryStopped = true;
-        auth.releaseTokenUser(conn);
-        auth.removeTokenUsers();
-        auth.removeTokenUsers();
-        assertTrue(auth.tokenUsers.isEmpty());
-        assertTrue(auth.tokenConnUsers.isEmpty());
-        assertTrue(auth.tokenUserConns.isEmpty());
-    }
-
-
-    @Test
-    public void testTokenUsersRemovedAtStop()
-    {
-        var auth = authenticator();
-        var local = localUser("carol", PASSWORD, "osh_viewer");
-        users.put("carol", local);
-        var conn = auth.authenticate("alice", tokenWithRoles("alice", "osh_operator")).connId;
-        auth.authenticate("alice", tokenWithRoles("alice", "osh_operator"));
-        auth.authenticate("bob", tokenWithRoles("bob", "osh_viewer"));
-        auth.authenticate("carol", tokenWithRoles("carol", "osh_admin"));
-
-        auth.removeTokenUsers();
-        assertEquals(Map.of("carol", local), users);
-
-        // a disconnect event that comes after the stop
-        auth.releaseTokenUser(conn);
-        assertEquals(Map.of("carol", local), users);
-    }
-
-
-    @Test
-    public void testNoTokenUserWithoutAccessControl()
-    {
-        // no user lookup at subscribe and publish, so no user is added
-        var auth = authenticator();
-        auth.accessControl = false;
-        var login = auth.authenticate("alice", tokenWithRoles("alice", "osh_admin"));
-        assertEquals("alice", login.user);
-        assertNotNull(login.connId);
-        assertTrue(users.isEmpty());
-        auth.releaseTokenUser(login.connId);
-        assertTrue(users.isEmpty());
-
-        // a login without a token has no connection ID
-        assertNull(authenticator(mixedConfig(), true).authenticate("alice", PASSWORD).connId);
-    }
-
-
-    @Test
-    public void testTokenUserHasNoUsablePassword()
-    {
-        authenticator().user("alice", tokenWithRoles("alice", "osh_admin"));
-        var pwd = users.get("alice").getPassword();
-        assertFalse(OshAuthenticator.passwordMatches(pwd, new char[0]));
-
-        // a random value for each user
-        assertTrue(pwd.length() >= 32);
-        authenticator().user("bob", tokenWithRoles("bob", "osh_admin"));
-        assertNotEquals(pwd, users.get("bob").getPassword());
-    }
-
-
     @Test
     public void testValidToken()
     {
@@ -494,24 +227,33 @@ public class TestOshAuthenticator
 
 
     @Test
-    public void testLoginHasTokenExpiry()
+    public void testTokenConnectionClosesAtTokenExpiry()
     {
-        var expiry = Instant.now().plusSeconds(300).truncatedTo(ChronoUnit.SECONDS);
-        var login = authenticator().authenticate("alice", token("alice", ISSUER, AUDIENCE, expiry, realmKeys));
-        assertEquals("alice", login.user);
-        assertEquals(expiry, login.tokenExpiry);
+        // the server gives the OAuth module the task that closes the connection
+        var auth = authenticator(mixedConfig(), true);
+        assertEquals("alice", auth.user("alice", token("alice")));
+        assertEquals(1, oauthTasks.size());
+        assertTrue(closedConnections.isEmpty());
 
-        // no expiry for a password or an anonymous login
-        assertNull(authenticator(mixedConfig(), true).authenticate("alice", PASSWORD).tokenExpiry);
-        assertNull(authenticator(mixedConfig(), false).authenticate(null, "").tokenExpiry);
+        // the OAuth module runs the task at the expiry time
+        oauthTasks.get(0).run();
+        assertEquals(List.of("connection of alice"), closedConnections);
+
+        // a password login has no token that expires
+        assertEquals("alice", auth.user("alice", PASSWORD));
+        assertEquals(1, oauthTasks.size());
     }
 
 
     @Test
-    public void testServiceAccount()
+    public void testTokenUserNotAnOshUser()
     {
-        var user = "service-account-osh-client";
-        assertEquals(user, authenticator().user(user, token(user)));
+        // the token is valid, but the OAuth module gives no OSH user for it
+        // (its autoAddUser setting is off and the user is not in OSH)
+        tokenUserKnown = false;
+        assertNull(authenticator().user("alice", token("alice")));
+        assertNull(authenticator(mixedConfig(), true).user("alice", token("alice")));
+        assertTrue(oauthTasks.isEmpty());
     }
 
 
@@ -523,10 +265,42 @@ public class TestOshAuthenticator
 
 
     @Test
-    public void testRefusedTokenIsNotTriedAsPassword()
+    public void testTokenOfAnotherUserIsNotTriedAsPassword()
     {
+        // the OAuth module accepts the token, so this is a token login: no other check follows
         assertNull(authenticator().user("bob", token("alice")));
+        assertNull(authenticator(mixedConfig(), true).user("bob", token("alice")));
         assertTrue(passwordChecks.isEmpty());
+    }
+
+
+    @Test
+    public void testTokenCheckIsFirst()
+    {
+        // the server asks the OAuth module for each password: it does not look into it
+        var auth = authenticator(mixedConfig(), true);
+        assertEquals("alice", auth.user("alice", token("alice")));
+        assertEquals("alice", auth.user("alice", PASSWORD));
+        assertEquals(2, tokenChecks.size());
+        assertEquals(PASSWORD, tokenChecks.get(1));
+
+        // the password check follows only if the OAuth module did not accept the password as a token
+        assertEquals(List.of("alice"), passwordChecks);
+
+        // an empty password is not sent to the OAuth module
+        assertNull(auth.user("alice", ""));
+        assertEquals(2, tokenChecks.size());
+    }
+
+
+    @Test
+    public void testRefusedTokenWithPasswordsAllowed()
+    {
+        // a token that the OAuth module refuses is then a password as any other: a wrong one
+        var auth = authenticator(mixedConfig(), true);
+        var expired = token("alice", ISSUER, AUDIENCE, Instant.now().minusSeconds(60), realmKeys);
+        assertNull(auth.user("alice", expired));
+        assertEquals(List.of("alice"), passwordChecks);
     }
 
 
@@ -544,7 +318,6 @@ public class TestOshAuthenticator
     public void testTokenOnlyRefusesLocalUserPassword()
     {
         // a user of the OSH config must also use a token
-        users.put("alice", localUser("alice", PASSWORD, "osh_viewer"));
         var auth = authenticator();
         assertNull(auth.user("alice", PASSWORD));
         assertEquals("alice", auth.user("alice", token("alice")));
@@ -592,6 +365,27 @@ public class TestOshAuthenticator
 
 
     @Test
+    public void testNodeWithoutOAuthModule()
+    {
+        // the token check of the server itself, on a node that cannot check tokens
+        var config = new MqttServerConfig();
+        config.tokenAuth = mixedConfig();
+        var noModule = new OshAuthenticator(null, config, () -> null, LOG);
+        assertNull(noModule.checkToken(token("alice"), () -> {}));
+
+        // the node does not have the jar of the OAuth module
+        var noJar = new OshAuthenticator(null, config, () -> {
+            throw new NoClassDefFoundError("org/sensorhub/impl/security/oauth/OAuthClient");
+        }, LOG);
+        assertNull(noJar.checkToken(token("alice"), () -> {}));
+
+        // each password login also goes to the token check: the log has the cause one time only
+        assertTrue(noModule.tokenCheckProblemLogged.get());
+        assertTrue(noJar.tokenCheckProblemLogged.get());
+    }
+
+
+    @Test
     public void testPasswordLoginWhenAllowed()
     {
         var auth = authenticator(mixedConfig(), true);
@@ -627,21 +421,6 @@ public class TestOshAuthenticator
         // the OAuth module refuses the token
         assertNull(authenticator().user("alice", token("alice", ISSUER, AUDIENCE, Instant.now().minusSeconds(60), realmKeys)));
         assertNull(authenticator().user("alice", token("alice", "https://keycloak.example/realms/other", AUDIENCE, Instant.now().plusSeconds(300), realmKeys)));
-
-        // the OAuth module accepts a token without an expiry time: the MQTT server refuses it,
-        // because it closes the connection at this time
-        assertNull(authenticator().user("alice", token("alice", ISSUER, AUDIENCE, null, realmKeys)));
         assertTrue(passwordChecks.isEmpty());
-    }
-
-
-    @Test
-    public void testIsJwt()
-    {
-        assertTrue(OshAuthenticator.isJwt(token("alice")));
-        assertFalse(OshAuthenticator.isJwt(PASSWORD));
-        assertFalse(OshAuthenticator.isJwt("a.b.c"));
-        assertFalse(OshAuthenticator.isJwt(""));
-        assertFalse(OshAuthenticator.isJwt(null));
     }
 }

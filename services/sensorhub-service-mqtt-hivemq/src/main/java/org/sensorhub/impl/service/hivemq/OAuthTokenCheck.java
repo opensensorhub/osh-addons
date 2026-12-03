@@ -19,7 +19,6 @@ import org.sensorhub.api.module.IModule;
 import org.sensorhub.api.security.IUserInfo;
 import org.sensorhub.impl.security.oauth.OAuthClient;
 import org.sensorhub.impl.security.oauth.OAuthTokenValidator;
-import org.sensorhub.impl.security.oauth.OAuthUser;
 
 
 /**
@@ -60,29 +59,14 @@ final class OAuthTokenCheck
 
 
     /**
-     * @return the user ID and the roles of the token, or null if the token
-     * is refused or the OAuth module is not started
+     * Asks the OAuth module to check a token
+     * @param onExpiry the task that the OAuth module runs when the token
+     * expires, if it accepts the token
+     * @return the OSH user of the token, or null if the token is refused,
+     * its user is not an OSH user, or the OAuth module is not started
      */
-    static IUserInfo checkToken(IModule<?> oauthModule, String token)
+    static IUserInfo checkToken(IModule<?> oauthModule, String token, Runnable onExpiry)
     {
-        return OAuthTokenValidator.validateToken((OAuthClient)oauthModule, token);
-    }
-
-
-    /**
-     * @return the autoAddUser setting of the OAuth module
-     */
-    static boolean autoAddUser(IModule<?> oauthModule)
-    {
-        return ((OAuthClient)oauthModule).getConfiguration().autoAddUser;
-    }
-
-
-    /**
-     * @return true if a token login added this user (HTTP or MQTT)
-     */
-    static boolean isTokenLoginUser(IUserInfo user)
-    {
-        return user instanceof OAuthUser;
+        return OAuthTokenValidator.validateToken((OAuthClient)oauthModule, token, onExpiry);
     }
 }

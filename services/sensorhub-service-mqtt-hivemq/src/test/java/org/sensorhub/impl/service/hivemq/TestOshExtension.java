@@ -32,11 +32,18 @@ public class TestOshExtension
     static final String TOPIC = "api/systems/1/datastreams/2/observations:data";
 
     final List<String> removedFromBroker = new ArrayList<>();
+    final List<String> disconnectedByBroker = new ArrayList<>();
     final OshExtension ext = new OshExtension(null, new MqttServer()) {
         @Override
         void removeBrokerSubscription(String clientId, String topic)
         {
             removedFromBroker.add(clientId + " " + topic);
+        }
+
+        @Override
+        void disconnectBrokerClient(String clientId)
+        {
+            disconnectedByBroker.add(clientId);
         }
     };
     final CountingHandler handler = new CountingHandler();
@@ -239,14 +246,16 @@ public class TestOshExtension
     public void testSessionRestoredAfterReconnect() throws Exception
     {
         // first connection: subscribe, then close
-        var conn1 = ext.connectionStarted("client1");
+        var conn1 = "conn1";
+        ext.connectionStarted("client1", conn1);
         ext.subscribeToTopic("user", "client1", TOPIC);
         ext.connectionClosed("client1", conn1);
         assertEquals(1, handler.unsubscribes);
         assertFalse(ext.isExactSubscription("client1", TOPIC));
 
         // new connection with the session of the broker: the handler starts again
-        var conn2 = ext.connectionStarted("client1");
+        var conn2 = "conn2";
+        ext.connectionStarted("client1", conn2);
         ext.sessionStarted("client1");
         ext.restoreSession("user", "client1", conn2, List.of(TOPIC));
         assertEquals(2, handler.subscribes);
@@ -263,13 +272,15 @@ public class TestOshExtension
     @Test
     public void testSessionRestoreChecksTheNewUser() throws Exception
     {
-        var conn1 = ext.connectionStarted("client1");
+        var conn1 = "conn1";
+        ext.connectionStarted("client1", conn1);
         ext.subscribeToTopic("alice", "client1", TOPIC);
         ext.connectionClosed("client1", conn1);
 
         // the same client ID connects as a user without the permission
         handler.allow = false;
-        var conn2 = ext.connectionStarted("client1");
+        var conn2 = "conn2";
+        ext.connectionStarted("client1", conn2);
         ext.restoreSession("bob", "client1", conn2, List.of(TOPIC));
         assertTrue(handler.users.contains("bob"));
         assertFalse(ext.isExactSubscription("client1", TOPIC));
@@ -281,7 +292,8 @@ public class TestOshExtension
     public void testSessionRestoreRefusesUnsupportedWildcard() throws Exception
     {
         handler.wildcards = false;
-        var conn = ext.connectionStarted("client1");
+        var conn = "conn1";
+        ext.connectionStarted("client1", conn);
         ext.restoreSession("user", "client1", conn, List.of("api/systems/+", TOPIC));
         assertEquals(List.of("client1 api/systems/+"), removedFromBroker);
         assertTrue(ext.isExactSubscription("client1", TOPIC));
@@ -293,7 +305,8 @@ public class TestOshExtension
     {
         // the handler module is stopped when the client connects again
         ext.unregisterHandler("api/", handler);
-        var conn = ext.connectionStarted("client1");
+        var conn = "conn1";
+        ext.connectionStarted("client1", conn);
         ext.restoreSession("user", "client1", conn, List.of(TOPIC));
         assertEquals(0, handler.subscribes);
         assertTrue(removedFromBroker.isEmpty());
@@ -306,9 +319,59 @@ public class TestOshExtension
 
 
     @Test
+    public void testExpiredTokenClosesItsConnection()
+    {
+        // the OAuth module calls this at the expiry time of the token of the connection
+        ext.started = true;
+        ext.connectionStarted("client1", "conn1");
+        ext.disconnectExpiredClient("client1", "conn1");
+        assertEquals(List.of("client1"), disconnectedByBroker);
+    }
+
+
+    @Test
+    public void testExpiredTokenDoesNotCloseALaterConnection()
+    {
+        // the client connects again with a new token and the same client ID,
+        // before the first token expires
+        ext.started = true;
+        ext.connectionStarted("client1", "conn1");
+        ext.connectionStarted("client1", "conn2");
+        ext.connectionClosed("client1", "conn1");
+        ext.disconnectExpiredClient("client1", "conn1");
+        assertTrue(disconnectedByBroker.isEmpty());
+
+        // the second token expires
+        ext.disconnectExpiredClient("client1", "conn2");
+        assertEquals(List.of("client1"), disconnectedByBroker);
+    }
+
+
+    @Test
+    public void testExpiredTokenOfAClosedConnection()
+    {
+        // the client disconnected before its token expired
+        ext.started = true;
+        ext.connectionStarted("client1", "conn1");
+        ext.connectionClosed("client1", "conn1");
+        ext.disconnectExpiredClient("client1", "conn1");
+
+        // a client ID that never logged in
+        ext.disconnectExpiredClient("client2", "conn9");
+        assertTrue(disconnectedByBroker.isEmpty());
+
+        // the server stopped while a token client was connected
+        ext.connectionStarted("client3", "conn3");
+        ext.started = false;
+        ext.disconnectExpiredClient("client3", "conn3");
+        assertTrue(disconnectedByBroker.isEmpty());
+    }
+
+
+    @Test
     public void testFailedLoginDoesNotStopAConnectedClient() throws Exception
     {
-        ext.connectionStarted("client1");
+        ext.connectionStarted("client1", "conn1");
         ext.subscribeToTopic("user", "client1", TOPIC);
 
         // a connection with the same client ID that did not log in closes
@@ -321,11 +384,13 @@ public class TestOshExtension
     @Test
     public void testReplacedConnectionDoesNotStopTheNewOne() throws Exception
     {
-        var conn1 = ext.connectionStarted("client1");
+        var conn1 = "conn1";
+        ext.connectionStarted("client1", conn1);
         ext.subscribeToTopic("user", "client1", TOPIC);
 
         // takeover: the new connection logs in, restores, then the old one closes
-        var conn2 = ext.connectionStarted("client1");
+        var conn2 = "conn2";
+        ext.connectionStarted("client1", conn2);
         ext.sessionStarted("client1");
         ext.restoreSession("user", "client1", conn2, List.of(TOPIC));
         ext.connectionClosed("client1", conn1);
@@ -339,11 +404,13 @@ public class TestOshExtension
     public void testLateRestoreOfAReplacedConnectionIsDropped() throws Exception
     {
         // alice connects with a session; her restore is slow
-        var conn1 = ext.connectionStarted("client1");
+        var conn1 = "conn1";
+        ext.connectionStarted("client1", conn1);
         ext.sessionStarted("client1");
 
         // bob takes the client ID before the restore of alice runs
-        var conn2 = ext.connectionStarted("client1");
+        var conn2 = "conn2";
+        ext.connectionStarted("client1", conn2);
         ext.sessionStarted("client1");
         ext.restoreSession("alice", "client1", conn1, List.of(TOPIC));
         assertEquals(0, handler.subscribes);
@@ -361,7 +428,8 @@ public class TestOshExtension
     @Test
     public void testLateRestoreOfAClosedConnectionIsDropped() throws Exception
     {
-        var conn1 = ext.connectionStarted("client1");
+        var conn1 = "conn1";
+        ext.connectionStarted("client1", conn1);
         ext.sessionStarted("client1");
         ext.connectionClosed("client1", conn1);
 

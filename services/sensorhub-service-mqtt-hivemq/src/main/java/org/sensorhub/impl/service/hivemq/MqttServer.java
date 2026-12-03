@@ -149,8 +149,9 @@ public class MqttServer extends AbstractModule<MqttServerConfig> implements IMqt
             }
             finally
             {
-                // also if HiveMQ did not stop the extension
-                oshExtension.removeTokenUsers();
+                // The OAuth module can call the disconnect method of this extension
+                // after the stop, when a token expires: it then has nothing to close
+                oshExtension.started = false;
             }
         }
     }
