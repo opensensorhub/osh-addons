@@ -18,6 +18,7 @@ import org.sensorhub.api.ISensorHub;
 import org.sensorhub.api.module.IModule;
 import org.sensorhub.api.security.IUserInfo;
 import org.sensorhub.impl.security.oauth.OAuthClient;
+import org.sensorhub.impl.security.oauth.OAuthTokenValidator;
 import org.sensorhub.impl.security.oauth.OAuthUser;
 
 
@@ -44,14 +45,8 @@ final class OAuthTokenCheck
      */
     static void checkAvailable()
     {
-        try
-        {
-            OAuthClient.class.getMethod("checkBearerToken", String.class);
-        }
-        catch (NoSuchMethodException e)
-        {
-            throw new NoSuchMethodError(e.getMessage());
-        }
+        // the Java VM loads the class here. An older jar does not have it
+        OAuthTokenValidator.class.getName();
     }
 
 
@@ -70,7 +65,7 @@ final class OAuthTokenCheck
      */
     static IUserInfo checkToken(IModule<?> oauthModule, String token)
     {
-        return ((OAuthClient)oauthModule).checkBearerToken(token);
+        return OAuthTokenValidator.validateToken((OAuthClient)oauthModule, token);
     }
 
 

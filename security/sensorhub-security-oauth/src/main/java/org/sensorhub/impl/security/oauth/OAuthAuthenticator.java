@@ -48,6 +48,7 @@ import org.eclipse.jetty.server.Authentication.User;
 import org.eclipse.jetty.server.UserIdentity;
 import org.eclipse.jetty.servlets.CrossOriginFilter;
 import org.sensorhub.api.security.ISecurityManager;
+import org.sensorhub.api.security.IUserInfo;
 import org.sensorhub.impl.service.OshLoginService;
 import org.slf4j.Logger;
 import org.vast.util.Asserts;
@@ -559,14 +560,18 @@ public class OAuthAuthenticator extends LoginAuthenticator {
     }
 
 
-    /*
+    /**
      * Checks a bearer token as the HTTP login does, for the modules that
      * accept tokens on other protocols (for example MQTT). It does not add
      * the user to the user registry.
-     * Returns the user ID and the roles of the token, or null if the token
-     * is refused or cannot be checked.
+     * The method has the signature of the token validator interface that is
+     * planned for sensorhub-core (ITokenValidator), so that this class can
+     * implement the interface when it is available.
+     * @param token the access token, in its encoded form
+     * @return the user ID and the roles of the token, or null if the token
+     * is refused or cannot be checked
      */
-    OAuthUser checkBearerToken(String token) {
+    public IUserInfo validateToken(String token) {
         try {
             DecodedJWT jwt = verifyBearerToken(token);
 

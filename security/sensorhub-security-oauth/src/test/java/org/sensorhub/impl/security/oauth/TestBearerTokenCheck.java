@@ -175,15 +175,30 @@ public class TestBearerTokenCheck
 
 
     @Test
+    public void testValidatorUsesTheAuthenticatorOfTheModule()
+    {
+        var token = sign(claims("alice"), realmKeys);
+        var module = new OAuthClient();
+
+        // the module is not started
+        assertNull(OAuthTokenValidator.validateToken(module, token));
+
+        module.authenticator = authenticator(config());
+        assertEquals("alice", OAuthTokenValidator.validateToken(module, token).getId());
+        assertNull(OAuthTokenValidator.validateToken(module, sign(claims("alice"), otherKeys)));
+    }
+
+
+    @Test
     public void testValidTokenGivesUserAndRoles()
     {
         var token = sign(claims("alice").withClaim("realm_access", Map.of("roles", List.of("osh_operator", "mqtt_sub"))), realmKeys);
-        var user = authenticator(config()).checkBearerToken(token);
+        var user = authenticator(config()).validateToken(token);
         assertEquals("alice", user.getId());
         assertEquals(List.of("anon", "osh_operator", "mqtt_sub"), List.copyOf(user.getRoles()));
 
         // a token without the roles claim gives only the anon role
-        user = authenticator(config()).checkBearerToken(sign(claims("bob"), realmKeys));
+        user = authenticator(config()).validateToken(sign(claims("bob"), realmKeys));
         assertEquals("bob", user.getId());
         assertEquals(List.of("anon"), List.copyOf(user.getRoles()));
     }
@@ -193,13 +208,13 @@ public class TestBearerTokenCheck
     public void testRefusedTokens()
     {
         var auth = authenticator(config());
-        assertNull(auth.checkBearerToken(sign(claims("alice").withExpiresAt(Instant.now().minusSeconds(60)), realmKeys)));
-        assertNull(auth.checkBearerToken(sign(claims("alice").withIssuer("https://keycloak.example/realms/other"), realmKeys)));
-        assertNull(auth.checkBearerToken(sign(claims("alice").withAudience("other"), realmKeys)));
-        assertNull(auth.checkBearerToken(sign(claims("alice"), otherKeys)));
-        assertNull(auth.checkBearerToken(sign(claims("alice").withKeyId("other-key"), realmKeys)));
-        assertNull(auth.checkBearerToken("not a token"));
-        assertNull(auth.checkBearerToken("a.b.c"));
+        assertNull(auth.validateToken(sign(claims("alice").withExpiresAt(Instant.now().minusSeconds(60)), realmKeys)));
+        assertNull(auth.validateToken(sign(claims("alice").withIssuer("https://keycloak.example/realms/other"), realmKeys)));
+        assertNull(auth.validateToken(sign(claims("alice").withAudience("other"), realmKeys)));
+        assertNull(auth.validateToken(sign(claims("alice"), otherKeys)));
+        assertNull(auth.validateToken(sign(claims("alice").withKeyId("other-key"), realmKeys)));
+        assertNull(auth.validateToken("not a token"));
+        assertNull(auth.validateToken("a.b.c"));
     }
 
 
@@ -208,7 +223,7 @@ public class TestBearerTokenCheck
     {
         var config = config();
         config.userIdField = "id";
-        assertNull(authenticator(config).checkBearerToken(sign(claims("alice"), realmKeys)));
+        assertNull(authenticator(config).validateToken(sign(claims("alice"), realmKeys)));
     }
 
 
@@ -218,11 +233,11 @@ public class TestBearerTokenCheck
         // no JWKS URL in the config
         var config = config();
         config.bearerTokenConfig.jwksUri = null;
-        assertNull(authenticator(config).checkBearerToken(sign(claims("alice"), realmKeys)));
+        assertNull(authenticator(config).validateToken(sign(claims("alice"), realmKeys)));
 
         // nothing listens on port 1
         config.bearerTokenConfig.jwksUri = "http://localhost:1/certs";
-        assertNull(authenticator(config).checkBearerToken(sign(claims("alice"), realmKeys)));
+        assertNull(authenticator(config).validateToken(sign(claims("alice"), realmKeys)));
     }
 
 
@@ -230,12 +245,12 @@ public class TestBearerTokenCheck
     public void testEcKey()
     {
         var auth = authenticator(config());
-        var user = auth.checkBearerToken(signEc(claims("alice").withKeyId(EC_KID)));
+        var user = auth.validateToken(signEc(claims("alice").withKeyId(EC_KID)));
         assertEquals("alice", user.getId());
 
         // the algorithm of the token does not match the type of the key
-        assertNull(auth.checkBearerToken(signEc(claims("alice"))));
-        assertNull(auth.checkBearerToken(sign(claims("alice").withKeyId(EC_KID), realmKeys)));
+        assertNull(auth.validateToken(signEc(claims("alice"))));
+        assertNull(auth.validateToken(sign(claims("alice").withKeyId(EC_KID), realmKeys)));
     }
 
 
@@ -243,11 +258,11 @@ public class TestBearerTokenCheck
     public void testAlgorithmsWithoutPublicKey()
     {
         var auth = authenticator(config());
-        assertNull(auth.checkBearerToken(claims("alice").sign(Algorithm.none())));
+        assertNull(auth.validateToken(claims("alice").sign(Algorithm.none())));
 
         // a token signed with the public key of the issuer as a shared secret
         var secret = realmKeys.getPublic().getEncoded();
-        assertNull(auth.checkBearerToken(claims("alice").sign(Algorithm.HMAC256(secret))));
+        assertNull(auth.validateToken(claims("alice").sign(Algorithm.HMAC256(secret))));
     }
 
 
@@ -259,7 +274,7 @@ public class TestBearerTokenCheck
             .withIssuer(ISSUER)
             .withAudience(AUDIENCE)
             .withClaim("preferred_username", "alice");
-        assertNull(authenticator(config()).checkBearerToken(sign(token, realmKeys)));
+        assertNull(authenticator(config()).validateToken(sign(token, realmKeys)));
     }
 
 
@@ -270,18 +285,18 @@ public class TestBearerTokenCheck
         var config = config();
         config.bearerTokenConfig.audience = null;
         var auth = authenticator(config);
-        assertNull(auth.checkBearerToken(sign(claims("alice"), realmKeys)));
-        assertNull(auth.checkBearerToken(sign(claims("alice").withAudience("other"), realmKeys)));
+        assertNull(auth.validateToken(sign(claims("alice"), realmKeys)));
+        assertNull(auth.validateToken(sign(claims("alice").withAudience("other"), realmKeys)));
 
         var noAudience = JWT.create()
             .withKeyId(KID)
             .withIssuer(ISSUER)
             .withExpiresAt(Instant.now().plusSeconds(300))
             .withClaim("preferred_username", "alice");
-        assertNull(auth.checkBearerToken(sign(noAudience, realmKeys)));
+        assertNull(auth.validateToken(sign(noAudience, realmKeys)));
 
         // an audience in the config: the token must have it
-        assertNull(authenticator(config()).checkBearerToken(sign(noAudience, realmKeys)));
+        assertNull(authenticator(config()).validateToken(sign(noAudience, realmKeys)));
     }
 
 
@@ -290,7 +305,7 @@ public class TestBearerTokenCheck
     {
         var config = config();
         config.bearerTokenConfig.issuer = null;
-        assertNull(authenticator(config).checkBearerToken(sign(claims("alice"), realmKeys)));
+        assertNull(authenticator(config).validateToken(sign(claims("alice"), realmKeys)));
     }
 
 
@@ -302,7 +317,7 @@ public class TestBearerTokenCheck
         var auth = authenticator(config);
 
         long t0 = System.currentTimeMillis();
-        assertNull(auth.checkBearerToken(sign(claims("alice"), realmKeys)));
+        assertNull(auth.validateToken(sign(claims("alice"), realmKeys)));
         long time = System.currentTimeMillis() - t0;
         assertTrue("The check must stop at the time limit, it took " + time + " ms", time < OAuthAuthenticator.JWKS_TIMEOUT_MS + 2000L);
     }
