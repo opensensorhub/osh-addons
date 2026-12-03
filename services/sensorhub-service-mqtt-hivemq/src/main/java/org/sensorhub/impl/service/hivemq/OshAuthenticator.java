@@ -272,6 +272,23 @@ public class OshAuthenticator implements SimpleAuthenticator
 
 
     /**
+     * @return the OSH user registry, or null if the node has none now. When
+     * the node stops, the registry can stop before the MQTT server.
+     */
+    Map<String, IUserInfo> userRegistryOrNull()
+    {
+        try
+        {
+            return userRegistry();
+        }
+        catch (IllegalStateException e)
+        {
+            return null;
+        }
+    }
+
+
+    /**
      * Ask the OAuth module of the node to check an access token
      * @return the user ID and the roles of the token, or null if the token
      * is refused or the OAuth module cannot check it (it is not on the node
@@ -434,8 +451,11 @@ public class OshAuthenticator implements SimpleAuthenticator
             tokenUserConns.remove(userID);
 
             // another module can replace the user while the client is connected
-            // (for example an HTTP login of the same user): then it stays
-            if (userRegistry().remove(userID, tokenUsers.remove(userID)))
+            // (for example an HTTP login of the same user): then it stays.
+            // No registry: the node stops, there is no user to remove
+            var tokenUser = tokenUsers.remove(userID);
+            var users = userRegistryOrNull();
+            if (users != null && users.remove(userID, tokenUser))
                 log.debug("Token user {} removed: no connection left", userID);
         }
     }
@@ -448,8 +468,10 @@ public class OshAuthenticator implements SimpleAuthenticator
     {
         synchronized (tokenConnUsers)
         {
-            var users = userRegistry();
-            tokenUsers.forEach(users::remove);
+            // no registry: the node stops, there is no user to remove
+            var users = tokenUsers.isEmpty() ? null : userRegistryOrNull();
+            if (users != null)
+                tokenUsers.forEach(users::remove);
             tokenUsers.clear();
             tokenConnUsers.clear();
             tokenUserConns.clear();

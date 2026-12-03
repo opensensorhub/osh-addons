@@ -56,6 +56,7 @@ public class TestOshAuthenticator
 
     // the autoAddUser setting of the OAuth module
     boolean autoAddUser = true;
+    boolean registryStopped;
 
 
     @BeforeClass
@@ -118,6 +119,8 @@ public class TestOshAuthenticator
         @Override
         Map<String, IUserInfo> userRegistry()
         {
+            if (registryStopped)
+                throw new IllegalStateException("No IUserRegistry implementation registered");
             return users;
         }
 
@@ -409,6 +412,24 @@ public class TestOshAuthenticator
         auth = authenticator();
         auth.releaseTokenUser(auth.authenticate("alice", tokenWithRoles("alice", "osh_admin")).connId);
         assertSame(local, users.get("alice"));
+    }
+
+
+    @Test
+    public void testStopAfterTheUserRegistryStopped()
+    {
+        var auth = authenticator();
+        var conn = auth.authenticate("alice", tokenWithRoles("alice", "osh_operator")).connId;
+        auth.authenticate("bob", tokenWithRoles("bob", "osh_viewer"));
+
+        // the node stops: the user registry stops before the MQTT server
+        registryStopped = true;
+        auth.releaseTokenUser(conn);
+        auth.removeTokenUsers();
+        auth.removeTokenUsers();
+        assertTrue(auth.tokenUsers.isEmpty());
+        assertTrue(auth.tokenConnUsers.isEmpty());
+        assertTrue(auth.tokenUserConns.isEmpty());
     }
 
 
