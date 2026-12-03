@@ -14,6 +14,8 @@ Copyright (C) 2024 Sensia Software LLC. All Rights Reserved.
 
 package org.sensorhub.impl.security.oauth;
 
+import java.math.BigInteger;
+import java.security.SecureRandom;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
@@ -23,8 +25,14 @@ import org.sensorhub.api.security.IUserInfo;
 
 public class OAuthUser implements IUserInfo
 {
+    private static final SecureRandom RANDOM = new SecureRandom();
+    
     private final String userID;
     private final Collection<String> roles;
+    
+    // The user logs in with a token only. A random value that nobody knows
+    // makes sure that no password login can match.
+    private final String password = new BigInteger(256, RANDOM).toString(36);
     
     
     public OAuthUser(String userID, Collection<String> roles)
@@ -72,7 +80,7 @@ public class OAuthUser implements IUserInfo
     @Override
     public String getPassword()
     {
-        return "";
+        return password;
     }
 
 

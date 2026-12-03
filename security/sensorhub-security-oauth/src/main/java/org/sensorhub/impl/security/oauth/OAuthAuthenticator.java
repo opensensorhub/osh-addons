@@ -48,9 +48,11 @@ import org.eclipse.jetty.server.Authentication.User;
 import org.eclipse.jetty.server.UserIdentity;
 import org.eclipse.jetty.servlets.CrossOriginFilter;
 import org.sensorhub.api.security.ISecurityManager;
+import org.sensorhub.impl.service.OshLoginService;
 import org.slf4j.Logger;
 import org.vast.util.Asserts;
 
+import javax.security.auth.Subject;
 import javax.servlet.ServletException;
 import javax.servlet.ServletRequest;
 import javax.servlet.ServletResponse;
@@ -61,6 +63,7 @@ import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.Principal;
 import java.security.PublicKey;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
@@ -152,6 +155,34 @@ public class OAuthAuthenticator extends LoginAuthenticator {
     @Override
     public boolean secureResponse(ServletRequest req, ServletResponse resp, boolean mandatory, User user) throws ServerAuthException {
         return false;
+    }
+
+
+    /*
+     * Creates the identity of a user that the OAuth provider has authenticated.
+     * The token is the proof of identity, so no password login is done.
+     */
+    protected UserIdentity loginOAuthUser(String userId, HttpServletRequest request, HttpServletResponse response) {
+        var user = (userId != null) ? securityManager.getUserInfo(userId) : null;
+        if (user == null)
+            return null;
+
+        // a local account with a password must log in with that password
+        if (!(user instanceof OAuthUser)) {
+            var password = user.getPassword();
+            if (password != null && !password.isEmpty())
+                return null;
+        }
+
+        Principal principal = new OshLoginService.UserPrincipal(user);
+        Subject subject = new Subject();
+        subject.getPrincipals().add(principal);
+        subject.setReadOnly();
+
+        String[] roles = user.getRoles().toArray(new String[0]);
+        UserIdentity identity = _loginService.getIdentityService().newUserIdentity(subject, principal, roles);
+        renewSession(request, response);
+        return identity;
     }
 
 
@@ -376,7 +407,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
                     }
 
                     // login and return UserAuth object
-                    UserIdentity user = login(userId, "", req);
+                    UserIdentity user = loginOAuthUser(userId, request, response);
                     if (user != null) {
                         UserAuthentication userAuth = new UserAuthentication(getAuthMethod(), user);
                         if (postLoginRedirectUrl != null) {

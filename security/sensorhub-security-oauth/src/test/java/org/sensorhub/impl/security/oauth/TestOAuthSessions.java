@@ -16,6 +16,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -27,6 +28,7 @@ import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
 import javax.security.auth.Subject;
 import javax.servlet.ServletRequest;
 import javax.servlet.http.HttpServlet;
@@ -47,6 +49,7 @@ import org.eclipse.jetty.util.security.Constraint;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.sensorhub.api.security.ISecurityManager;
 import org.slf4j.LoggerFactory;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTCreator;
@@ -134,9 +137,15 @@ public class TestOAuthSessions
         node.addConnector(nodeConnector);
         nodeContext = new ServletContextHandler(ServletContextHandler.SESSIONS);
 
+        // the user of the test tokens is a user of the node (autoAddUser is off)
+        var testUser = new OAuthUser(USER_ID, List.of("user"));
+        var securityManager = (ISecurityManager)Proxy.newProxyInstance(
+            ISecurityManager.class.getClassLoader(), new Class<?>[] {ISecurityManager.class},
+            (proxy, method, args) -> "getUserInfo".equals(method.getName()) && USER_ID.equals(args[0]) ? testUser : null);
+
         var security = new ConstraintSecurityHandler();
         security.setLoginService(new TestLoginService());
-        security.setAuthenticator(new OAuthAuthenticator(config, "http://localhost", false, null,
+        security.setAuthenticator(new OAuthAuthenticator(config, "http://localhost", false, securityManager,
             LoggerFactory.getLogger(TestOAuthSessions.class)));
         var constraint = new Constraint();
         constraint.setName("auth");
@@ -342,7 +351,7 @@ public class TestOAuthSessions
     }
 
 
-    /* accepts any user that the authenticator has already verified */
+    /* gives the identity service. The authenticator does not call login() for a token */
     static class TestLoginService implements LoginService
     {
         IdentityService identityService = new DefaultIdentityService();
