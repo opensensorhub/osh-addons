@@ -166,7 +166,7 @@ The client gets the answer `Bad user name or password` for each refused login. L
 - Mode 2, and the client sent a password that is not a token. Use a token, or use mode 3.
 - The token expired. Get a new token. Keycloak tokens are valid for a short time (frequently 5 to 15 minutes).
 - The user name is not the user name in the token. The server reads it from the claim that the user ID field of the OAuth module gives.
-- The OAuth module is not on the node, is not started, or has no JSON Web Key Set Endpoint. If the jar of the module is not on the node (or is older than 2.0.0), the log shows an error when the MQTT server starts and at each token login.
+- The OAuth module is not on the node, is not started, or has no JSON Web Key Set Endpoint. If the jar of the module is not on the node (or is older than 1.1.0), the log shows an error when the MQTT server starts and at each token login.
 - **Token Issuer** is not exactly the `iss` value of the token. A different host name, port or `http`/`https` is sufficient to fail.
 - The token does not have the audience that **Token Audience** gives, or **Token Audience** is empty. The OAuth module refuses all tokens when this field is empty.
 - The token has no expiry time (`exp`), or **Token Issuer** is empty.
@@ -188,7 +188,7 @@ The client connects but cannot subscribe or publish: the user has no OSH role th
 
 #### Token login settings
 
-The MQTT server does not check tokens itself. It uses the token check of the OAuth module (`sensorhub-security-oauth`, version 2.0.0 or later), which is the check of HTTP bearer tokens. The settings are in two places.
+The MQTT server does not check tokens itself. It uses the token check of the OAuth module (`sensorhub-security-oauth`, version 1.1.0 or later), which is the check of HTTP bearer tokens. The settings are in two places.
 
 MQTT Server config, **Token Login** (`tokenAuth` in the config file):
 

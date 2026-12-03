@@ -42,7 +42,7 @@ public class OshAuthenticator implements SimpleAuthenticator
     final static String TOKEN_CONN_PROP = "TOKEN_CONN";
     final static int AUTH_TIMEOUT_MS = 5000;
     final static String NO_OAUTH_JAR_MSG = "Token login is on, but the node does not have the OAuth module "
-        + "(the jar sensorhub-security-oauth, version 2.0.0 or later). The server refuses all token logins. "
+        + "(the jar sensorhub-security-oauth, version 1.1.0 or later). The server refuses all token logins. "
         + "Add this jar to the node and start the node again, or set Token Login > Enabled to off. Cause: {}";
     
     final ISecurityManager securityMgr;
