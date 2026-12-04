@@ -60,6 +60,86 @@ import com.hivemq.extension.sdk.api.services.intializer.ClientInitializer;
 import com.hivemq.extension.sdk.api.services.publish.Publish;
 
 
+/**
+ * <p>
+ * HiveMQ extension that connects the embedded broker to the OSH modules that
+ * own the topics (the handlers, see {@link IMqttServer.IMqttHandler}). It
+ * checks the login of each client. It gives each SUBSCRIBE, UNSUBSCRIBE and
+ * PUBLISH to the handler of the topic, and starts and stops the handler
+ * subscriptions.
+ * </p>
+ *
+ * <p><b>Three levels of state</b></p>
+ * <ol>
+ * <li>Connection: one network connection of a client. HiveMQ owns it. A
+ * connection that logs in gets a connection ID ({@code CONN_PROP}).
+ * {@code clientConns} holds, for each client ID, the connection that owns
+ * the handler subscriptions of this client ID.</li>
+ * <li>HiveMQ subscription: a topic filter in the session of a client ID.
+ * HiveMQ owns it. In a persistent session, it stays after the connection
+ * closes.</li>
+ * <li>Handler subscription and OSH event bus subscription: a handler
+ * subscription is an accepted {@code onSubscribe()} of the handler of a
+ * topic, for one client ID. {@code clientTopics} holds the topics of each
+ * client ID, and {@code clientUsers} holds its user. The handler gets the
+ * user, not the client ID. It decides which OSH event bus subscriptions it
+ * opens, and this class does not see them. For example, the CS API handler
+ * opens one event bus subscription for all the clients of a data topic and
+ * counts the clients. For an event topic or a wildcard filter, it only
+ * checks the user. The handler sends each message with {@code publish()}.</li>
+ * </ol>
+ * <p>
+ * Aim: while a client is connected, each topic in {@code clientTopics} has
+ * one handler subscription, or waits for its handler. A client that is not
+ * connected has no handler subscription. The comment of each method tells
+ * which level it changes.
+ * </p>
+ *
+ * <p><b>Events of a client, in order</b></p>
+ * <ol>
+ * <li>CONNECT: {@link OshAuthenticator} checks the credentials. If it
+ * accepts them, it puts the OSH user and a new connection ID in the
+ * connection attributes ({@code MQTT_USER_PROP}, {@code CONN_PROP}).</li>
+ * <li>Login accepted: {@code connectionStarted()} makes this connection the
+ * owner of the client ID.</li>
+ * <li>CONNACK: {@code sessionStarted()} stops the handler subscriptions that
+ * an earlier connection with the same client ID left. If HiveMQ has a
+ * session for the client ID, {@code restoreSession()} starts a handler
+ * subscription for each topic filter of the session. It checks each topic
+ * as a new SUBSCRIBE of the user of this connection.</li>
+ * <li>SUBSCRIBE: {@link OshSubscribeHandler} calls
+ * {@code subscribeToTopic()}.</li>
+ * <li>Message to the client: the handler calls {@code publish()}.
+ * {@link OshDeliveryFilter} checks a message that matches only a wildcard
+ * filter of the client.</li>
+ * <li>PUBLISH from the client: {@link OshPublishHandler} gives the message
+ * to the handler of the topic. HiveMQ does not send it to the
+ * subscribers.</li>
+ * <li>UNSUBSCRIBE: {@link OshUnsubscribeHandler} calls
+ * {@code unsubscribeFromTopic()}.</li>
+ * <li>Disconnect: {@code connectionClosed()} stops the handler subscriptions
+ * of the client ID, if this connection is the owner.</li>
+ * </ol>
+ *
+ * <p><b>Special cases</b></p>
+ * <ul>
+ * <li>A login fails with the client ID of a connected client: the
+ * connection has no connection ID, so its disconnect stops nothing.</li>
+ * <li>A second connection logs in with the same client ID (takeover): the
+ * new connection becomes the owner, so the disconnect of the earlier
+ * connection stops nothing.</li>
+ * <li>A session topic is refused at restore (the resource is gone, or the
+ * user does not have the permission): it is removed from the session in
+ * HiveMQ.</li>
+ * <li>A handler is registered after clients subscribed (for example, its
+ * module starts again): {@code restoreSubscriptions()} starts its handler
+ * subscriptions from {@code clientTopics}.</li>
+ * </ul>
+ * <p>
+ * Token logins: when the token of a connection expires, the OAuth module
+ * calls {@code disconnectExpiredClient()}.
+ * </p>
+ */
 public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServer
 {
     static final String LOG_SUBSCRIBE_MSG = "Received SUBSCRIBE clientId={}, topic={}: ";
@@ -67,11 +147,14 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     static final String CONN_PROP = "OSH_CONN";
     
     MqttServer service;
+    // topic prefix + "*" -> handler that owns these topics
     MapWithWildcards<IMqttHandler> handlers = new MapWithWildcards<>();
+    // client ID -> topics that have a handler subscription, or that wait for their handler
     Map<String, Set<String>> clientTopics = new ConcurrentHashMap<>();
+    // client ID -> OSH user of the client, to subscribe again when a handler is registered
     Map<String, String> clientUsers = new ConcurrentHashMap<>();
-    // client ID -> ID of the connection that owns the subscriptions of the client.
-    // Only this connection can remove them when it closes.
+    // client ID -> ID of the connection that owns the handler subscriptions of the client.
+    // Only this connection can stop them when it closes.
     Map<String, String> clientConns = new ConcurrentHashMap<>();
     // locks for the changes of owner and the work that depends on the owner
     final Object[] clientLocks = new Object[64];
@@ -94,6 +177,18 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     volatile boolean started;
 
 
+    /**
+     * Gives HiveMQ the callbacks of this extension. Each callback handles
+     * events of a client:
+     * <ul>
+     * <li>authenticator: CONNECT</li>
+     * <li>subscription authorizer: SUBSCRIBE</li>
+     * <li>interceptors of each connection (client initializer): UNSUBSCRIBE,
+     * PUBLISH from the client, PUBLISH to the client</li>
+     * <li>lifecycle listener: login accepted, connection closed</li>
+     * <li>CONNACK interceptor: start of the session of a connection</li>
+     * </ul>
+     */
     @Override
     public void extensionStart(ExtensionStartInput extensionStartInput, ExtensionStartOutput extensionStartOutput)
     {
@@ -106,6 +201,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
         });
             
         // set authorizers to authorize and handle incoming SUBSCRIBE and PUBLISH
+        // SUBSCRIBE: the authorizer calls subscribeToTopic().
+        // PUBLISH: the authorizer does nothing. The publish handler below handles it
         var oshAuthz = new OshAuthorizers(this);
         Services.securityRegistry().setAuthorizerProvider(authorizerProviderInput -> {
             return oshAuthz;
@@ -143,8 +240,6 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
                     @Override
                     public void onAuthenticationSuccessful(AuthenticationSuccessfulInput authenticationSuccessfulInput)
                     {
-                        // this connection now owns the subscriptions of the client ID.
-                        // The authenticator gave the connection its ID
                         var connId = authenticationSuccessfulInput.getConnectionInformation()
                             .getConnectionAttributeStore().getAsString(CONN_PROP).orElseThrow();
                         connectionStarted(authenticationSuccessfulInput.getClientInformation().getClientId(), connId);
@@ -163,8 +258,9 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
             }
         });
 
-        // start the subscriptions of a persistent session again when its client connects again.
-        // The broker keeps them, but the handlers stopped when the earlier connection closed
+        // start the handler subscriptions of a persistent session again when its client
+        // connects again. HiveMQ kept the HiveMQ subscriptions, but the handler
+        // subscriptions stopped when the earlier connection closed
         Services.interceptorRegistry().setConnackOutboundInterceptorProvider(providerInput -> (connackIn, connackOut) -> {
             var connack = connackIn.getConnackPacket();
             if (connack.getReasonCode() != ConnackReasonCode.SUCCESS)
@@ -175,7 +271,6 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
             var userId = attrs.getAsString(OshAuthenticator.MQTT_USER_PROP).orElse(ISecurityManager.ANONYMOUS_USER);
             var connId = attrs.getAsString(CONN_PROP).orElse(null);
 
-            // subscriptions of an earlier connection that did not close yet (takeover)
             sessionStarted(clientId);
 
             if (connack.getSessionPresent() && connId != null)
@@ -214,8 +309,10 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     
     
     /**
-     * A client logged in: its connection now owns the subscriptions of the
-     * client ID
+     * A client logged in: its connection now owns the handler subscriptions
+     * of the client ID. Only the owner changes here. After a takeover, the
+     * handler subscriptions of the earlier connection stay until
+     * {@code sessionStarted()} of the new connection.
      * @param connId the ID that the authenticator gave to the connection
      */
     void connectionStarted(String clientId, String connId)
@@ -228,9 +325,10 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
 
 
     /**
-     * The server accepted a connection: remove the subscriptions that an
-     * earlier connection with the same client ID left (takeover). The client
-     * has not sent a SUBSCRIBE on the new connection yet.
+     * The server accepted a connection: stop the handler subscriptions that
+     * an earlier connection with the same client ID left (takeover). The
+     * client has not sent a SUBSCRIBE on the new connection yet. This method
+     * does not change the HiveMQ subscriptions.
      */
     void sessionStarted(String clientId)
     {
@@ -241,6 +339,13 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
 
 
+    /**
+     * @return the lock of a client ID (64 locks for all the client IDs).
+     * {@code connectionStarted()}, {@code sessionStarted()},
+     * {@code connectionClosed()} and {@code restoreSession()} take it, so
+     * that the owner does not change while they work. A SUBSCRIBE, an
+     * UNSUBSCRIBE and {@code restoreSubscriptions()} do not take it.
+     */
     Object clientLock(String clientId)
     {
         return clientLocks[Math.floorMod(clientId.hashCode(), clientLocks.length)];
@@ -248,11 +353,12 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
 
 
     /**
-     * A connection closed: stop the subscriptions of its client.
+     * A connection closed: stop the handler subscriptions of its client ID.
      * Nothing is done if the connection does not own them. This is a
      * connection that did not log in (for example a wrong password with the
      * client ID of a connected client), or a connection that a new connection
-     * with the same client ID replaced.
+     * with the same client ID replaced. This method does not change the
+     * HiveMQ subscriptions.
      * @param connId ID of the connection, or null if it did not log in
      */
     void connectionClosed(String clientId, String connId)
@@ -268,7 +374,11 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
 
 
-    /** Stop the handler subscriptions of a client and forget its topics */
+    /**
+     * Stop the handler subscriptions of a client and forget its topics and
+     * its user. This method does not change the HiveMQ subscriptions. The
+     * callers hold the lock of the client ID.
+     */
     void releaseClient(String clientId)
     {
         clientUsers.remove(clientId);
@@ -277,6 +387,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
         {
             for (var topic: topicList)
             {
+                // no handler: the topic waited for its handler, or its handler was
+                // unregistered
                 var handler = handlers.get(topic);
                 if (handler != null)
                 {
@@ -286,6 +398,7 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
                     }
                     catch (MqttException e)
                     {
+                        // ignored: the other topics are still stopped
                     }
                 }
             }
@@ -294,17 +407,16 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
 
 
     /**
-     * Start the subscriptions of a persistent session again. The broker
-     * keeps them while the client is not connected, but the handlers stop
-     * when the connection closes.
+     * Start the handler subscriptions of a persistent session again. HiveMQ
+     * keeps the HiveMQ subscriptions while the client is not connected, but
+     * the handler subscriptions stop when the connection closes.
      * Each topic is checked as a new SUBSCRIBE of the user of the new
-     * connection. A subscription that is refused now is removed from the
-     * session in the broker.
+     * connection. A topic that is refused now is removed from the session in
+     * HiveMQ.
      * Nothing is done if the connection does not own the client ID now: it
-     * closed, or a new connection replaced it. That connection does its own
-     * restore, with the check of its own user.
+     * closed, or a new connection replaced it and does its own restore.
      * @param connId ID of the connection that asks for the restore
-     * @param topics topic filters of the session in the broker
+     * @param topics topic filters of the session in HiveMQ
      */
     void restoreSession(String userId, String clientId, String connId, Collection<String> topics)
     {
@@ -321,6 +433,13 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
 
 
+    /**
+     * The work of {@code restoreSession()}, for each topic filter that
+     * HiveMQ kept in the session. Three cases:
+     * the handler accepts the topic (the handler subscription starts),
+     * no handler is registered for the topic (the topic waits),
+     * or there is an error (the HiveMQ subscription is removed).
+     */
     private void doRestoreSession(String userId, String clientId, Collection<String> topics)
     {
         int restored = 0, removed = 0;
@@ -345,7 +464,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
             }
             catch (Exception e)
             {
-                // for example, the resource is gone or this user does not have the permission
+                // for example, the resource is gone or the user does not have the
+                // permission. A HiveMQ subscription must not stay without a handler subscription
                 log.debug("Cannot restore session subscription of {} to {}: {}", clientId, topic, e.getMessage());
                 removeBrokerSubscription(clientId, topic);
                 removed++;
@@ -363,7 +483,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
      * Nothing is done if the connection is not the connection of the client
      * ID now: it closed, or the client connected again with the same client
      * ID (for example with a new token). The server closes by client ID, so
-     * it must not close this later connection.
+     * it must not close this later connection. {@code connectionClosed()}
+     * then stops the handler subscriptions.
      * @param connId ID of the connection that logged in with the token
      */
     void disconnectExpiredClient(String clientId, String connId)
@@ -390,6 +511,11 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
     
     
+    /**
+     * Deploy the websocket endpoint on the HTTP server of the node. The proxy
+     * opens one TCP connection to the MQTT port for each websocket, so a
+     * websocket client is a usual connection for HiveMQ and for this class.
+     */
     void deployWebSocketProxy(String endPoint, int mqttPort)
     {
         service.getParentHub().getModuleRegistry().waitForModuleType(IHttpServer.class, ModuleState.STARTED)
@@ -416,6 +542,27 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
     
     
+    /**
+     * Start the handler subscription of a client to a topic. The callers are
+     * {@link OshSubscribeHandler} (a SUBSCRIBE of a connected client) and
+     * {@code doRestoreSession()} (a topic filter that HiveMQ kept in a
+     * session). This method does not change the HiveMQ subscription.
+     * <ul>
+     * <li>No handler is registered for the topic: returns false. A SUBSCRIBE
+     * is then refused (Topic filter invalid). A session topic then waits for
+     * its handler.</li>
+     * <li>The topic is a wildcard filter and the handler does not accept
+     * wildcard filters: throws {@code InvalidTopicException}.</li>
+     * <li>The client already has this topic (a second SUBSCRIBE to the same
+     * topic): the handler is not called again. Returns true.</li>
+     * <li>A new topic for the client: {@code onSubscribe()} of the handler
+     * checks the user and the topic. If it throws, the topic is not recorded.
+     * If not, the topic is recorded. Returns true.</li>
+     * </ul>
+     * @throws MqttException if the handler refuses the topic. A handler can
+     * also refuse with an unchecked exception, for example
+     * {@code AccessControlException}
+     */
     boolean subscribeToTopic(String userId, String clientId, String topic) throws MqttException
     {
         // if a handler is found, use it to authorize/subscribe to this topic
@@ -426,6 +573,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
             if (isFilter(topic) && !handler.supportsWildcards())
                 throw new InvalidTopicException("Wildcard topic filters are not supported on this topic");
 
+            // the handler is called one time for each client and topic, because
+            // a handler can count its clients
             var topics = clientTopics.computeIfAbsent(clientId, k -> ConcurrentHashMap.newKeySet());
             if (!topics.contains(topic))
             {
@@ -436,7 +585,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
                 // so a retry of a rejected subscribe is checked again
                 handler.onSubscribe(userId, topic, this);
 
-                // a parallel subscribe to the same topic was recorded first
+                // a parallel subscribe to the same topic was recorded first:
+                // tell the handler to stop this second one
                 if (!topics.add(topic))
                     handler.onUnsubscribe(userId, topic, this);
 
@@ -451,6 +601,22 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
     
     
+    /**
+     * Stop the handler subscription of a client to a topic. The caller is
+     * {@link OshUnsubscribeHandler}, for each topic filter of an UNSUBSCRIBE.
+     * This method does not change the HiveMQ subscription.
+     * <ul>
+     * <li>The client has the topic and its handler is registered: the topic
+     * is removed from the topics of the client, and
+     * {@code onUnsubscribe()} of the handler is called. Returns true.</li>
+     * <li>The client does not have the topic (it did not subscribe, the
+     * SUBSCRIBE was refused, or this is a second UNSUBSCRIBE): the handler is
+     * not called. Returns false.</li>
+     * <li>No handler is registered for the topic now: nothing is done, and a
+     * topic that the client has stays in {@code clientTopics}. Returns
+     * false.</li>
+     * </ul>
+     */
     boolean unsubscribeFromTopic(String userId, String clientId, String topic) throws MqttException
     {
         var handler = handlers.get(topic);
@@ -492,6 +658,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
 
     /**
      * Check a message that a client gets only through a wildcard topic filter
+     * ({@link OshDeliveryFilter} calls this for each message on a topic that
+     * is not in the topics of the client). No subscription changes here.
      * @return true if the handler of the topic allows it, false otherwise
      */
     boolean canDeliverToWildcard(String userId, String clientId, String topic)
@@ -512,6 +680,10 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
 
 
+    /**
+     * The extension stops: undeploy the websocket endpoint. The handler
+     * subscriptions and the connections do not change here.
+     */
     @Override
     public void extensionStop(ExtensionStopInput extensionStopInput, ExtensionStopOutput extensionStopOutput)
     {
@@ -540,9 +712,14 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
 
 
     /**
-     * Give a new handler the subscriptions that clients made before it was
-     * registered. HiveMQ keeps them when a handler module restarts, but the
-     * handler only learns about a topic through onSubscribe().
+     * Start the handler subscriptions that clients made before this handler
+     * was registered. HiveMQ keeps the HiveMQ subscriptions when a handler
+     * module restarts, but the handler learns a topic only through
+     * {@code onSubscribe()}.
+     * The topics are in {@code clientTopics}: the topics of its clients when
+     * it was unregistered, and the session topics that waited for it. Each
+     * topic is checked as a new SUBSCRIBE. A topic that is refused is removed
+     * from {@code clientTopics} and from HiveMQ.
      */
     void restoreSubscriptions(IMqttHandler handler)
     {
@@ -585,7 +762,11 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     }
 
 
-    /** Remove a subscription from the client in HiveMQ */
+    /**
+     * Remove a HiveMQ subscription of a client, when its handler subscription
+     * cannot start again. This is the only place where this class changes a
+     * HiveMQ subscription.
+     */
     void removeBrokerSubscription(String clientId, String topic)
     {
         Services.subscriptionStore().removeSubscription(clientId, topic)
@@ -599,6 +780,10 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     @Override
     public void unregisterHandler(String topicPrefix, IMqttHandler handler)
     {
+        // a handler module stops. onUnsubscribe() is not called: the handler must
+        // close its own OSH event bus subscriptions. The topics of the clients stay
+        // in clientTopics and in HiveMQ, for restoreSubscriptions(). Until a handler
+        // is registered again, a SUBSCRIBE or a PUBLISH on these topics is refused
         handlers.remove(topicPrefix + "*");
     }
 
@@ -613,6 +798,7 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
     @Override
     public CompletableFuture<Boolean> publish(String topic, ByteBuffer payload, ByteBuffer correlData)
     {
+        // OshDeliveryFilter checks the message for a client that gets it through a wildcard filter
         Publish message = Builders.publish()
             .topic(topic)
             .qos(Qos.AT_LEAST_ONCE)
@@ -621,6 +807,8 @@ public class OshExtension implements ExtensionMain, EmbeddedExtension, IMqttServ
             .retain(false)
             .build();
         Services.publishService().publish(message);
+
+        // true even if the publish fails
         return CompletableFuture.completedFuture(true);
     }
 
