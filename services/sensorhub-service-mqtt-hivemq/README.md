@@ -258,7 +258,7 @@ A user that a token login added has a random password that nobody knows. It cann
 Known limits:
 
 - The request for the public keys has a time limit of 2 seconds in the OAuth module. If the issuer does not answer in this time, the login is refused.
-- If the roles of a user change at the issuer, open connections keep the old roles until the client connects again with a new token.
+- If the roles of a user change at the issuer, OSH keeps the old roles until it gets a new token of this user, at a login or in an HTTP request. An open subscription to an exact topic is not checked again when the roles change.
 - The Admin UI cannot change the permissions of a user that a token added.
 - A user that a token added cannot get permissions on a resource that it makes. If the roles of the user do not give all permissions (`*`), a publication that makes a resource (for example a system) makes the resource, but the log shows `Internal error handling PUBLISH message` with a `ClassCastException`. The user then has only the permissions of its roles on the new resource. A publication of observations is not affected. The cause is in the OSH core.
 - The basic security realm of OSH cannot write its permissions file (`user_permissions.json`) while the OSH users contain a user that a token added. This is the time until the last token of the user expires. The cause is in the OSH core. Users that the OAuth module adds give the same error. The realm writes the file in two cases:
