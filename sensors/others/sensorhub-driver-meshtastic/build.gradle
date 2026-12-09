@@ -10,7 +10,7 @@ version = '2.0.0'
 
 dependencies {
     implementation 'org.sensorhub:sensorhub-core:' + oshCoreVersion
-    implementation project(':sensorhub-comm-SimpleJavaBLE')
+    implementation project(':sensorhub-comm-simplejavable')
     implementation 'org.simpleble:simplejavable:1.1.0'
     embeddedImpl "com.google.protobuf:protobuf-java:4.28.2"
     testImplementation "junit:junit:4.13.1"
