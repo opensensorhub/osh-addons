@@ -23,6 +23,11 @@ public class NavConfig extends SensorConfig
     
     @DisplayInfo(desc="Path of CSV file containing a subset of airports to expose data for")
     public String airportFilterPath;
-    
+
+
+    @DisplayInfo(desc="Period at which to check if the navigation database was reloaded "
+        + "(e.g. new AIRAC cycle) and publish its entries again, in seconds (0 to disable)")
+    public int reloadCheckPeriod = 300;
+
     
 }
