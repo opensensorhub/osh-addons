@@ -88,7 +88,7 @@ class TokenExpiryMonitor
             }
             catch (RuntimeException e)
             {
-                log.error("Error in the task of an expired token", e);
+                log.error("Error while running token expiry callback", e);
             }
         }, delayMs);
     }
