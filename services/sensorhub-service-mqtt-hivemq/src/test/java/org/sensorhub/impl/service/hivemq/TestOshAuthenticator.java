@@ -15,33 +15,20 @@ Copyright (C) 2026 GeoRobotix Innovative Research. All Rights Reserved.
 package org.sensorhub.impl.service.hivemq;
 
 import static org.junit.Assert.*;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
-import java.security.interfaces.RSAPrivateKey;
-import java.security.interfaces.RSAPublicKey;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import org.junit.BeforeClass;
 import org.junit.Test;
 import org.sensorhub.api.security.ISecurityManager;
-import org.sensorhub.impl.security.oauth.OAuthUser;
+import org.sensorhub.api.security.ITokenValidator;
+import org.sensorhub.impl.security.BasicSecurityRealmConfig.UserConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import com.auth0.jwt.JWT;
-import com.auth0.jwt.algorithms.Algorithm;
-import com.auth0.jwt.exceptions.JWTVerificationException;
 
 
 public class TestOshAuthenticator
 {
-    static final String ISSUER = "https://keycloak.example/realms/osh";
-    static final String AUDIENCE = "osh";
-    static final String KID = "key1";
     static final String PASSWORD = "secret";
-
-    static KeyPair realmKeys;
+    static final String TOKEN_PREFIX = "token-of-";
 
     static final Logger LOG = LoggerFactory.getLogger(TestOshAuthenticator.class);
 
@@ -56,14 +43,20 @@ public class TestOshAuthenticator
     // false: the user of a valid token is not an OSH user (autoAddUser of the OAuth module is off)
     boolean tokenUserKnown = true;
 
-
-    @BeforeClass
-    public static void createKeys() throws Exception
-    {
-        var gen = KeyPairGenerator.getInstance("RSA");
-        gen.initialize(2048);
-        realmKeys = gen.generateKeyPair();
-    }
+    // The token check of the OAuth module, replaced by a stub: the token is opaque, and
+    // the stub accepts token(userID) only. The OAuth module tests the real token check
+    // (TestBearerTokenCheck) and the users of the tokens (TestTokenUsers)
+    final ITokenValidator validator = (token, onExpiry) -> {
+        tokenChecks.add(token);
+        if (!tokenUserKnown || !token.startsWith(TOKEN_PREFIX))
+            return null;
+        // the OAuth module keeps the expiry task of a token that it accepts:
+        // the test runs the tasks when it wants
+        oauthTasks.add(onExpiry);
+        var user = new UserConfig();
+        user.userID = token.substring(TOKEN_PREFIX.length());
+        return user;
+    };
 
 
     static TokenAuthConfig tokenConfig()
@@ -84,29 +77,14 @@ public class TestOshAuthenticator
 
 
     /* authenticator without a security manager: access control on, one user with a password.
-       The token check of the OAuth module is replaced by a check with the test keys. The
-       OAuth module also adds and removes the users of the tokens: see its tests. */
+       The token validator is the stub, or none if the node has no started OAuth module */
     class TestAuthenticator extends OshAuthenticator
     {
         boolean accessControl = true;
-        final boolean oauthModule;
 
         TestAuthenticator(MqttServerConfig config, boolean oauthModule)
         {
-            super(null, config, () -> null, LOG);
-            this.oauthModule = oauthModule;
-        }
-
-        /* the OAuth module keeps the expiry task of a token that it accepts:
-           the test runs the tasks when it wants */
-        @Override
-        OAuthUser checkToken(String token, Runnable onExpiry)
-        {
-            tokenChecks.add(token);
-            var user = oauthModule && tokenUserKnown ? checkTestToken(token) : null;
-            if (user != null)
-                oauthTasks.add(onExpiry);
-            return user;
+            super(null, config, () -> oauthModule ? validator : null, LOG);
         }
 
         @Override
@@ -145,76 +123,16 @@ public class TestOshAuthenticator
     }
 
 
-    /* what the OAuth module does: check the signature, the issuer, the audience and the
-       expiry if the token has one, then read the user ID and the Keycloak realm roles */
-    static OAuthUser checkTestToken(String token)
-    {
-        try
-        {
-            var verified = JWT.require(Algorithm.RSA256((RSAPublicKey)realmKeys.getPublic(), null))
-                .withIssuer(ISSUER)
-                .withAudience(AUDIENCE)
-                .build().verify(token);
-
-            var roles = new ArrayList<String>(List.of("anon"));
-            var realmAccess = verified.getClaim("realm_access").as(Object.class);
-            if (realmAccess instanceof Map && ((Map<?,?>)realmAccess).get("roles") instanceof List)
-            {
-                for (var role: (List<?>)((Map<?,?>)realmAccess).get("roles"))
-                    roles.add((String)role);
-            }
-            return new OAuthUser(verified.getClaim("preferred_username").asString(), roles);
-        }
-        catch (JWTVerificationException e)
-        {
-            return null;
-        }
-    }
-
-
     TestAuthenticator authenticator()
     {
         return authenticator(tokenConfig(), true);
     }
 
 
-    static String token(String username, String issuer, String audience, Instant expiry, KeyPair keys)
+    /* a token that the stub accepts for this user */
+    static String token(String userID)
     {
-        var builder = JWT.create()
-            .withKeyId(KID)
-            .withIssuer(issuer)
-            .withClaim("preferred_username", username);
-        if (audience != null)
-            builder.withAudience(audience);
-        if (expiry != null)
-            builder.withExpiresAt(expiry);
-        return builder.sign(Algorithm.RSA256((RSAPublicKey)keys.getPublic(), (RSAPrivateKey)keys.getPrivate()));
-    }
-
-
-    static String token(String username)
-    {
-        return token(username, ISSUER, AUDIENCE, Instant.now().plusSeconds(300), realmKeys);
-    }
-
-
-    /* a token with the given value at the given path, as Keycloak does for realm_access/roles */
-    static String tokenWithClaim(String username, String claim, Object value)
-    {
-        return JWT.create()
-            .withKeyId(KID)
-            .withIssuer(ISSUER)
-            .withAudience(AUDIENCE)
-            .withExpiresAt(Instant.now().plusSeconds(300))
-            .withClaim("preferred_username", username)
-            .withPayload(Map.of(claim, value))
-            .sign(Algorithm.RSA256((RSAPublicKey)realmKeys.getPublic(), (RSAPrivateKey)realmKeys.getPrivate()));
-    }
-
-
-    static String tokenWithRoles(String username, String... roles)
-    {
-        return tokenWithClaim(username, "realm_access", Map.of("roles", List.of(roles)));
+        return TOKEN_PREFIX + userID;
     }
 
 
@@ -298,8 +216,7 @@ public class TestOshAuthenticator
     {
         // a token that the OAuth module refuses is then a password as any other: a wrong one
         var auth = authenticator(mixedConfig(), true);
-        var expired = token("alice", ISSUER, AUDIENCE, Instant.now().minusSeconds(60), realmKeys);
-        assertNull(auth.user("alice", expired));
+        assertNull(auth.user("alice", "refused-token"));
         assertEquals(List.of("alice"), passwordChecks);
     }
 
@@ -412,15 +329,5 @@ public class TestOshAuthenticator
         assertEquals(ISecurityManager.ANONYMOUS_USER, authenticator(mixedConfig(), false).user(null, ""));
         assertNull(authenticator(mixedConfig(), true).user(null, ""));
         assertEquals(ISecurityManager.ANONYMOUS_USER, authenticator(new TokenAuthConfig(), false).user(null, ""));
-    }
-
-
-    @Test
-    public void testRefusedTokens()
-    {
-        // the OAuth module refuses the token
-        assertNull(authenticator().user("alice", token("alice", ISSUER, AUDIENCE, Instant.now().minusSeconds(60), realmKeys)));
-        assertNull(authenticator().user("alice", token("alice", "https://keycloak.example/realms/other", AUDIENCE, Instant.now().plusSeconds(300), realmKeys)));
-        assertTrue(passwordChecks.isEmpty());
     }
 }
