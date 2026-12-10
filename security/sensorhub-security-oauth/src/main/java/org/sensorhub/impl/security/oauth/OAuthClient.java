@@ -62,6 +62,19 @@ public class OAuthClient extends AbstractModule<OAuthClientConfig>
     }
 
 
+    /**
+     * Gives the authenticator to the modules that check tokens on other
+     * protocols (for example MQTT). The security manager gives only a wrapper
+     * of the authenticator, which is not an
+     * {@link org.sensorhub.api.security.ITokenValidator}.
+     * @return the authenticator of the module, or null if the module is not started
+     */
+    public Authenticator getAuthenticator()
+    {
+        return authenticator;
+    }
+
+
     @Override
     protected void doStop() throws SensorHubException
     {

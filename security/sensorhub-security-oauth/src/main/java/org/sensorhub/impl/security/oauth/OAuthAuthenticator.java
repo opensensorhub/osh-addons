@@ -49,6 +49,7 @@ import org.eclipse.jetty.server.Authentication.User;
 import org.eclipse.jetty.server.UserIdentity;
 import org.eclipse.jetty.servlets.CrossOriginFilter;
 import org.sensorhub.api.security.ISecurityManager;
+import org.sensorhub.api.security.ITokenValidator;
 import org.sensorhub.api.security.IUserInfo;
 import org.sensorhub.impl.service.OshLoginService;
 import org.slf4j.Logger;
@@ -76,7 +77,7 @@ import java.util.*;
 import java.util.concurrent.TimeUnit;
 
 
-public class OAuthAuthenticator extends LoginAuthenticator {
+public class OAuthAuthenticator extends LoginAuthenticator implements ITokenValidator {
     private static final String AUTH_METHOD_OAUTH2 = "OAUTH2";
     private static final String OAUTH_CODE_CALLBACK_PATH = "/oauthcode";
     private static final String LOGOUT_PATH = "/logout";
@@ -577,21 +578,6 @@ public class OAuthAuthenticator extends LoginAuthenticator {
      * user of the node for this token. If the autoAddUser setting is on, the
      * user of the token is added to the user registry until the token
      * expires (see {@link #addTokenUser(OAuthUser, Instant)}).
-     * The method has the signature of the token validator interface that is
-     * planned for sensorhub-core (ITokenValidator), so that this class can
-     * implement the interface when it is available.
-     * @param token the access token, in its encoded form
-     * @return the user of the login, or null if the token is refused, it
-     * cannot be checked, or its user is not a user of this node
-     */
-    public IUserInfo validateToken(String token) {
-        return validateToken(token, null);
-    }
-
-
-    /**
-     * Checks a bearer token as {@link #validateToken(String)} does, for a
-     * module that keeps a connection open after the login (for example MQTT).
      * @param token the access token, in its encoded form
      * @param onExpiry the task to run when the token expires, if the token is
      * accepted: the module gives the method that closes its connection. The
@@ -601,6 +587,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
      * @return the user of the login, or null if the token is refused, it
      * cannot be checked, or its user is not a user of this node
      */
+    @Override
     public IUserInfo validateToken(String token, Runnable onExpiry) {
         try {
             DecodedJWT jwt = verifyBearerToken(token);

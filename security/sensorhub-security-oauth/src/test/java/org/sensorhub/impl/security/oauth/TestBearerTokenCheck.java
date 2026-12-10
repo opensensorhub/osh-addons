@@ -37,6 +37,7 @@ import java.util.Map;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.sensorhub.api.security.ITokenValidator;
 import org.slf4j.LoggerFactory;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTCreator;
@@ -189,17 +190,18 @@ public class TestBearerTokenCheck
 
 
     @Test
-    public void testValidatorUsesTheAuthenticatorOfTheModule()
+    public void testModuleGivesTokenValidator()
     {
         var token = sign(claims("alice"), realmKeys);
         var module = new OAuthClient();
 
         // the module is not started
-        assertNull(OAuthTokenValidator.validateToken(module, token, null));
+        assertNull(module.getAuthenticator());
 
         module.authenticator = authenticator(config());
-        assertEquals("alice", OAuthTokenValidator.validateToken(module, token, () -> {}).getId());
-        assertNull(OAuthTokenValidator.validateToken(module, sign(claims("alice"), otherKeys), () -> {}));
+        var validator = (ITokenValidator)module.getAuthenticator();
+        assertEquals("alice", validator.validateToken(token, () -> {}).getId());
+        assertNull(validator.validateToken(sign(claims("alice"), otherKeys), () -> {}));
     }
 
 
