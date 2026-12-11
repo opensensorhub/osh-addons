@@ -130,7 +130,7 @@ mosquitto_sub -h <node address> -p 1883 -u <Keycloak user> -P "$TOKEN" -t '<topi
 
 A user in the OSH config can also log in with a token. The Keycloak user name must be the same as the OSH user name. This user gets its roles from OSH, not from the token.
 
-If the OAuth module cannot check tokens (the module is not on the node, it is not started, or its endpoint is not a URL), no user can log in. The server does not go back to password login.
+When token login is on, the MQTT server waits up to 10 s for the OAuth module when it starts. If the OAuth module does not start in this time (it is not on the node, it is not started, or it is older than 1.1.0), the MQTT server does not start and shows an error. If the OAuth module stops later, or cannot check tokens (its endpoint is not a URL), the server refuses all tokens. It does not go back to password login.
 
 #### Mode 3: tokens and passwords
 
@@ -166,7 +166,7 @@ The client gets the answer `Bad user name or password` for each refused login. L
 - Mode 2, and the client sent a password that is not a token. Use a token, or use mode 3.
 - The token expired. Get a new token. Keycloak tokens are valid for a short time (frequently 5 to 15 minutes).
 - The user name is not the user name in the token. The server reads it from the claim that the user ID field of the OAuth module gives.
-- The OAuth module is not on the node, is not started, or has no JSON Web Key Set Endpoint. If the jar of the module is not on the node (or is older than 1.1.0), the log shows an error when the MQTT server starts and at the first login.
+- The OAuth module stopped after the MQTT server started, or it has no JSON Web Key Set Endpoint.
 - **Token Issuer** is not exactly the `iss` value of the token. A different host name, port or `http`/`https` is sufficient to fail.
 - The token does not have the audience that **Token Audience** gives, or **Token Audience** is empty. The OAuth module refuses all tokens when this field is empty.
 - The token has no expiry time (`exp`), or **Token Issuer** is empty.

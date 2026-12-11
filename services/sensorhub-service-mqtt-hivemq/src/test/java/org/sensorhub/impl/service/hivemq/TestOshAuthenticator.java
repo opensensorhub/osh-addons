@@ -84,7 +84,12 @@ public class TestOshAuthenticator
 
         TestAuthenticator(MqttServerConfig config, boolean oauthModule)
         {
-            super(null, config, () -> oauthModule ? validator : null, LOG);
+            this(config, oauthModule ? validator : null);
+        }
+
+        TestAuthenticator(MqttServerConfig config, ITokenValidator tokenValidator)
+        {
+            super(null, config, () -> tokenValidator, LOG);
         }
 
         @Override
@@ -267,9 +272,8 @@ public class TestOshAuthenticator
     @Test
     public void testInvalidTokenSettingsDoNotAllowPasswords()
     {
-        // token login is on but the OAuth module cannot check tokens (it is not on the node,
-        // it is not started or its settings are not valid): the server refuses all users,
-        // it does not go back to passwords
+        // token login is on but no OAuth module checks tokens (it stopped after the
+        // MQTT server started): the server refuses all users, it does not go back to passwords
         var auth = authenticator(tokenConfig(), true, false);
         assertNull(auth.user("alice", PASSWORD));
         assertNull(auth.user("alice", token("alice")));
@@ -290,15 +294,28 @@ public class TestOshAuthenticator
         var noModule = new OshAuthenticator(null, config, () -> null, LOG);
         assertNull(noModule.checkToken(token("alice"), () -> {}));
 
-        // the node does not have the jar of the OAuth module
-        var noJar = new OshAuthenticator(null, config, () -> {
-            throw new NoClassDefFoundError("org/sensorhub/impl/security/oauth/OAuthClient");
-        }, LOG);
-        assertNull(noJar.checkToken(token("alice"), () -> {}));
-
         // each password login also goes to the token check: the log has the cause one time only
         assertTrue(noModule.tokenCheckProblemLogged.get());
-        assertTrue(noJar.tokenCheckProblemLogged.get());
+    }
+
+
+    @Test
+    public void testOAuthModuleStopped()
+    {
+        // the OAuth module stopped after the MQTT server started: the token
+        // validator of the security manager has no OAuth module to ask
+        ITokenValidator stopped = (token, onExpiry) -> {
+            throw new IllegalStateException("No Token Validator implementation registered");
+        };
+        var config = new MqttServerConfig();
+        config.requireAuth = true;
+        config.tokenAuth = mixedConfig();
+        var auth = new TestAuthenticator(config, stopped);
+        assertNull(auth.user("alice", token("alice")));
+        assertTrue(auth.tokenCheckProblemLogged.get());
+
+        // passwords still work if allowed
+        assertEquals("alice", auth.user("alice", PASSWORD));
     }
 
 

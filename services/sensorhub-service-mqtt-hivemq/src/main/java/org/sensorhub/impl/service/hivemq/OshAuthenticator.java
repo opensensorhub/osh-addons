@@ -24,7 +24,6 @@ import org.eclipse.jetty.util.security.Credential;
 import org.sensorhub.api.security.ISecurityManager;
 import org.sensorhub.api.security.ITokenValidator;
 import org.sensorhub.api.security.IUserInfo;
-import org.sensorhub.impl.security.oauth.OAuthClient;
 import org.slf4j.Logger;
 import com.hivemq.extension.sdk.api.auth.SimpleAuthenticator;
 import com.hivemq.extension.sdk.api.auth.parameter.SimpleAuthInput;
@@ -37,13 +36,13 @@ public class OshAuthenticator implements SimpleAuthenticator
 {
     final static String MQTT_USER_PROP = "MQTT_USER";
     final static int AUTH_TIMEOUT_MS = 5000;
-    final static String NO_OAUTH_JAR_MSG = "Token login is on, but the node does not have the OAuth module "
-        + "(the jar sensorhub-security-oauth, version 1.1.0 or later). The server refuses all token logins. "
-        + "Add this jar to the node and start the node again, or set Token Login > Enabled to off. Cause: {}";
+    final static String NO_TOKEN_VALIDATOR_MSG = "Token login is on, but no started OAuth module "
+        + "(sensorhub-security-oauth, version 1.1.0 or later) checks tokens on this node. "
+        + "Start the OAuth module, or set Token Login > Enabled to off";
     
     final ISecurityManager securityMgr;
     final MqttServerConfig config;
-    final Supplier<ITokenValidator> oauthModule;
+    final Supplier<ITokenValidator> tokenValidator;
     final Logger log;
     
     // The method of the extension that closes a connection when its token
@@ -59,28 +58,20 @@ public class OshAuthenticator implements SimpleAuthenticator
     OshAuthenticator(OshExtension oshExt)
     {
         this(oshExt.service.getParentHub().getSecurityManager(), oshExt.service.getConfiguration(),
-            () -> {
-                // the token validator of the OAuth module, or null if the module is not started.
-                // A LinkageError if the node does not have the jar of the OAuth module.
-                // Not from the security manager: it gives a wrapper that is not a token validator
-                var oauth = oshExt.service.getParentHub().getModuleRegistry().getModuleByType(OAuthClient.class);
-                return oauth != null && oauth.getAuthenticator() instanceof ITokenValidator validator ? validator : null;
-            }, oshExt.log);
+            () -> oshExt.service.tokenValidator, oshExt.log);
     }
 
 
     /**
-     * @param oauthModule gives the OAuth module of the node, or null if the
-     * node has none. It is read at each token login, because the OAuth module
-     * can start after the MQTT server. It gives a LinkageError if the node
-     * does not have the jar of the OAuth module.
+     * @param tokenValidator gives the token validator, or null if there is none.
+     * The MQTT server gets it from the security manager when it starts.
      */
-    OshAuthenticator(ISecurityManager securityMgr, MqttServerConfig config, Supplier<ITokenValidator> oauthModule, Logger log)
+    OshAuthenticator(ISecurityManager securityMgr, MqttServerConfig config, Supplier<ITokenValidator> tokenValidator, Logger log)
     {
         this.securityMgr = securityMgr;
         this.config = config;
-        this.oauthModule = oauthModule;
         this.log = log;
+        this.tokenValidator = tokenValidator;
 
         var anon = config.requireAuth ? "" : ". Connections without a user name are accepted (requireAuth is off)";
         if (isTokenOnly())
@@ -89,20 +80,6 @@ public class OshAuthenticator implements SimpleAuthenticator
             log.warn("MQTT login: token and password (allowPasswordLogin is on). The OAuth module checks the tokens{}", anon);
         else
             log.info("MQTT login: password{}", anon);
-
-        // tell the operator at start, not only at the first token login
-        if (isTokenLoginOn())
-        {
-            try
-            {
-                // the Java VM loads the class here
-                OAuthClient.class.getName();
-            }
-            catch (LinkageError e)
-            {
-                log.error(NO_OAUTH_JAR_MSG, e.toString());
-            }
-        }
     }
 
 
@@ -234,33 +211,28 @@ public class OshAuthenticator implements SimpleAuthenticator
 
 
     /**
-     * Ask the OAuth module of the node to check an access token
+     * Ask the token validator of the node (the OAuth module) to check an access token
      * @param onExpiry the task that the OAuth module runs when the token
      * expires, if it accepts the token
      * @return the OSH user of the token, or null if the token is refused,
-     * its user is not an OSH user, or the OAuth module cannot check it (it
-     * is not on the node or it is not started)
+     * its user is not an OSH user, or no started OAuth module checks tokens
      */
     IUserInfo checkToken(String token, Runnable onExpiry)
     {
         try
         {
-            var validator = oauthModule.get();
-            if (validator == null)
-            {
-                if (tokenCheckProblemLogged.compareAndSet(false, true))
-                    log.warn("Token login refused: the node has no started OAuth module");
-                return null;
-            }
-            return validator.validateToken(token, onExpiry);
+            var validator = tokenValidator.get();
+            if (validator != null)
+                return validator.validateToken(token, onExpiry);
         }
-        catch (LinkageError e)
+        catch (IllegalStateException e)
         {
-            // the jar of the OAuth module is not on the node, or it is too old
-            if (tokenCheckProblemLogged.compareAndSet(false, true))
-                log.error(NO_OAUTH_JAR_MSG, e.toString());
-            return null;
+            // the OAuth module stopped: the security manager has no token validator
         }
+
+        if (tokenCheckProblemLogged.compareAndSet(false, true))
+            log.warn(NO_TOKEN_VALIDATOR_MSG);
+        return null;
     }
 
 
