@@ -35,4 +35,9 @@ public class Config extends SensorConfig {
     @DisplayInfo(desc = "Comm settings used to interface over serial, UDP, TCP, etc.")
     public CommProviderConfig<?> commSettings;
 
+    @DisplayInfo(label = "BLE Connection",
+            desc = "Enable when using a BLE comm provider. The driver will perform Meshtastic " +
+                    "GATT operations directly on the radio's BLE service.")
+    public boolean bleConnection = false;
+
 }
