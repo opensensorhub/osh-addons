@@ -14,6 +14,9 @@ Copyright (C) 2024 Sensia Software LLC. All Rights Reserved.
 
 package org.sensorhub.impl.security.oauth;
 
+import java.math.BigInteger;
+import java.security.SecureRandom;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
@@ -23,8 +26,21 @@ import org.sensorhub.api.security.IUserInfo;
 
 public class OAuthUser implements IUserInfo
 {
+    private static final SecureRandom RANDOM = new SecureRandom();
+    
     private final String userID;
     private final Collection<String> roles;
+    
+    // The user logs in with a token only. A random value that nobody knows
+    // makes sure that no password login can match.
+    private final String password = new BigInteger(256, RANDOM).toString(36);
+    
+    // Set if only bearer tokens added this user to the user registry: the
+    // expiry time of the token of the user that expires last. The user is
+    // removed at this time. Null for the other users (for example of a
+    // browser login): they are not removed.
+    // The authenticator sets it before it puts the user in the registry.
+    Instant tokenExpiry;
     
     
     public OAuthUser(String userID, Collection<String> roles)
@@ -72,7 +88,7 @@ public class OAuthUser implements IUserInfo
     @Override
     public String getPassword()
     {
-        return "";
+        return password;
     }
 
 

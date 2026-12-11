@@ -25,6 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.regex.Pattern;
 import org.sensorhub.api.comm.mqtt.IMqttServer;
 import org.sensorhub.api.common.SensorHubException;
+import org.sensorhub.api.security.ITokenValidator;
 import org.sensorhub.impl.module.AbstractModule;
 import com.google.common.io.ByteStreams;
 import com.hivemq.configuration.service.InternalConfigurations;
@@ -50,11 +51,30 @@ public class MqttServer extends AbstractModule<MqttServerConfig> implements IMqt
     
     EmbeddedHiveMQ hiveMQ;
     OshExtension oshExtension;
+    volatile ITokenValidator tokenValidator;
     
     
     @Override
     protected void doStart() throws SensorHubException
     {
+        // token login needs the token validator that the OAuth module registers.
+        // The security manager waits up to 10 s for it
+        tokenValidator = null;
+        if (config.tokenAuth != null && config.tokenAuth.enabled)
+        {
+            try
+            {
+                // tell the user that the module waits, and is not stuck
+                reportStatus("Token login is on: waiting for the OAuth module to check tokens (up to 10 s)");
+                tokenValidator = getParentHub().getSecurityManager().getTokenValidator();
+                clearStatus();
+            }
+            catch (IllegalStateException e)
+            {
+                throw new SensorHubException(OshAuthenticator.NO_TOKEN_VALIDATOR_MSG, e);
+            }
+        }
+        
         oshExtension = new OshExtension(getParentHub(), this);
         
         // if config is not provided, create config folder
@@ -101,6 +121,22 @@ public class MqttServer extends AbstractModule<MqttServerConfig> implements IMqt
         {
             throw new SensorHubException("Cannot start embedded HiveMQ server", e);
         }
+
+        // HiveMQ starts also if the extension failed, and then accepts all
+        // clients without a login check: do not leave the server open
+        if (!oshExtension.started)
+        {
+            try
+            {
+                hiveMQ.close();
+            }
+            catch (Exception e)
+            {
+                getLogger().error("Error closing embedded HiveMQ server", e);
+            }
+            hiveMQ = null;
+            throw new SensorHubException("The MQTT server is stopped: its login check did not start (see the HiveMQ error in the log)");
+        }
     }
     
     
@@ -130,6 +166,12 @@ public class MqttServer extends AbstractModule<MqttServerConfig> implements IMqt
             catch (Exception e)
             {
                 throw new SensorHubException("Error closing embedded HiveMQ server", e);
+            }
+            finally
+            {
+                // The OAuth module can call the disconnect method of this extension
+                // after the stop, when a token expires: it then has nothing to close
+                oshExtension.started = false;
             }
         }
     }
