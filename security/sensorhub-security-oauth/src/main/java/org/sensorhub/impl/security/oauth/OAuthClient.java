@@ -14,10 +14,11 @@ Copyright (C) 2012-2016 Sensia Software LLC. All Rights Reserved.
 
 package org.sensorhub.impl.security.oauth;
 
-import org.eclipse.jetty.security.Authenticator;
+import org.eclipse.jetty.security.SecurityHandler;
 import org.sensorhub.api.common.SensorHubException;
 import org.sensorhub.api.service.IHttpServer;
 import org.sensorhub.impl.module.AbstractModule;
+import org.sensorhub.impl.service.HttpServer;
 import org.sensorhub.impl.service.HttpServerConfig;
 
 
@@ -31,7 +32,7 @@ import org.sensorhub.impl.service.HttpServerConfig;
  */
 public class OAuthClient extends AbstractModule<OAuthClientConfig>
 {
-    Authenticator authenticator;
+    OAuthAuthenticator authenticator;
     
     
     @Override
@@ -58,14 +59,47 @@ public class OAuthClient extends AbstractModule<OAuthClientConfig>
             getParentHub().getSecurityManager(),
             getLogger());
         
-        getParentHub().getSecurityManager().registerAuthenticator(authenticator);
+        // The HTTP server configures the authenticator only when the HTTP server starts.
+        // On a restart of this module, configure the new authenticator here, else HTTP
+        // logins fail until the node restarts
+        if (httpServer instanceof HttpServer http && http.getServletHandler() != null)
+        {
+            SecurityHandler securityHandler = http.getServletHandler().getSecurityHandler();
+            if (securityHandler != null && securityHandler.getLoginService() != null)
+                authenticator.setConfiguration(securityHandler);
+        }
+        
+        var securityMgr = getParentHub().getSecurityManager();
+        securityMgr.registerAuthenticator(authenticator);
+        securityMgr.registerTokenValidator(authenticator);
     }
 
 
     @Override
     protected void doStop() throws SensorHubException
     {
-        //getParentHub().getSecurityManager().registerAuthenticator(null);
+        if (authenticator != null)
+        {
+            // HTTP and the other protocols (for example MQTT) then have no
+            // token check. A role that the start did not register is skipped
+            var securityMgr = getParentHub().getSecurityManager();
+            try
+            {
+                securityMgr.unregisterTokenValidator(authenticator);
+            }
+            catch (IllegalStateException e)
+            {
+                // not registered
+            }
+            try
+            {
+                securityMgr.unregisterAuthenticator(authenticator);
+            }
+            catch (IllegalStateException e)
+            {
+                // not registered
+            }
+        }
         this.authenticator = null;
     }
 
