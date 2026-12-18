@@ -9,8 +9,9 @@ allprojects {
   group = 'org.sensorhub'
 }
 
-ext.oshCoreVersion = '2.0.1'
 //apply from: gradle.oshCoreDir + '/common.gradle'
+
+ext.oshCoreVersion = '2.+' // automatically pick up latest compatible version for all addons
 version = oshCoreVersion
 description = 'OSH Add-ons'
 
@@ -47,7 +48,6 @@ subprojects {
     }
   }
   
-  version = oshCoreVersion
   ext.pom = {} // pom data that subprojects can append to
   
   // inject all repositories from included builds if any
