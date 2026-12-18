@@ -1,6 +1,6 @@
 description = 'Moving Feature API'
 ext.details = 'Implementation of OGC Moving Feature API'
-
+version = '0.1.0'
 
 dependencies {
   implementation 'org.sensorhub:sensorhub-core:' + oshCoreVersion
