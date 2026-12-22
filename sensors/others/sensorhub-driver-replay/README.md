@@ -33,5 +33,6 @@ The following describes the configuration parameters for this module.
 - **Start Time (ISO UTC)** (*Optional*): The timestamp of the earliest observations from the archived data set to transmit, starting transmission of observations\nSee the corresponding data store for when data is available
 - **End Time (ISO UTC)** (*Optional*): The timestamp of the latest observations from the archived data set to transmit, ending transmission of observations\nSee the corresponding data store for when data is available
 - **Batch Sizing**: For playback, tuning this output will enable smoother performance, however the higher the value the more memory usage
+- **Keep Gaps**: Gaps over 5 seconds are skipped. Check this if records are more than 5 seconds apart
 - **Auto Start**: If checked will immediately start this module when OpenSensorHub is launched
 

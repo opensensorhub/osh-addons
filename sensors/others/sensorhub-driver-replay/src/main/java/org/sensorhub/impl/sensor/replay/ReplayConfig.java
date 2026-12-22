@@ -38,4 +38,8 @@ public class ReplayConfig extends SensorConfig {
 
     @DisplayInfo(label = "Batch Sizing", desc = "For playback, tuning this output will enable smoother performance, however the higher the value the more memory usage")
     public int batchSize = 100;
+
+    @DisplayInfo(label = "Keep Gaps", desc = "Gaps over 5 seconds are "
+            + "skipped. Check this if records are more than 5 seconds apart")
+    public boolean keepGaps = false;
 }
