@@ -13,9 +13,11 @@
  ******************************* END LICENSE BLOCK ***************************/
 package org.sensorhub.impl.sensor.replay;
 
+import net.opengis.swe.v20.Category;
 import net.opengis.swe.v20.DataComponent;
 import net.opengis.swe.v20.DataEncoding;
 import net.opengis.swe.v20.DataType;
+import net.opengis.swe.v20.Text;
 import org.sensorhub.api.data.DataEvent;
 import org.sensorhub.api.data.IDataStreamInfo;
 import org.sensorhub.api.data.IObsData;
@@ -25,6 +27,7 @@ import org.sensorhub.api.database.IObsSystemDatabase;
 import org.sensorhub.impl.sensor.VarRateSensorOutput;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.vast.swe.SWEHelper;
 
 import java.time.Instant;
 import java.util.List;
@@ -103,6 +106,10 @@ public class ReplayOutput extends VarRateSensorOutput<ReplaySensor> {
 
     public void doInit() {
 
+        // Start from the beginning, also after a restart
+        batchIndex = 0;
+        queue.clear();
+
         obsFilter = new ObsFilter.Builder()
                 .withDataStreams(dataStreamKey.getInternalID())
                 .withPhenomenonTimeDuring(startTime, endTime)
@@ -178,11 +185,12 @@ public class ReplayOutput extends VarRateSensorOutput<ReplaySensor> {
         }
     }
 
-    void publishOutput(final IObsData observation) {
+    void publishOutput(final IObsData observation, boolean hasText) {
 
         latestRecord = observation.getResult();
 
-        for (int index = 0; index < latestRecord.getAtomCount(); ++index) {
+        for (int index = 0; hasText && index < latestRecord.getAtomCount();
+                ++index) {
 
             if (DataType.ASCII_STRING == latestRecord.getDataType(index) || DataType.UTF_STRING == latestRecord.getDataType(index)) {
 
@@ -231,6 +239,15 @@ public class ReplayOutput extends VarRateSensorOutput<ReplaySensor> {
 
     public void publishObservations() {
 
+        // Only look for null strings if the record has text fields:
+        // video frames have millions of fields and no text
+        boolean hasText = null != SWEHelper.findComponent(
+                getRecordDescription(),
+                c -> c instanceof Text || c instanceof Category);
+        boolean keepGaps = parentSensor.getConfiguration().keepGaps;
+        long previous = startTime.toEpochMilli();
+        long due = System.nanoTime() / 1_000_000;
+
         while (doWork.get()) {
 
             try {
@@ -239,6 +256,31 @@ public class ReplayOutput extends VarRateSensorOutput<ReplaySensor> {
 
                 for (IObsData observation : observations) {
 
+                    // Time between this record and the previous one
+                    long time = observation.getPhenomenonTime().toEpochMilli();
+                    long gap = time - previous;
+                    boolean looped = previous > time;
+                    previous = time;
+
+                    if (1 == numTotalSamples)
+                        gap = 1000; // Send a single record once per second
+                    else if (looped)
+                        gap = 0; // Send the first record again right away
+                    else if (5000 < gap && !keepGaps)
+                        gap = 1000; // Shorten a long gap
+
+                    // This record is due one gap after the previous one
+                    due += gap;
+                    long now = System.nanoTime() / 1_000_000;
+                    if (now > due)
+                        due = now; // We are late: send this record now
+
+                    // Short sleeps so a long gap does not delay stopping
+                    while (doWork.get() && due > now) {
+                        Thread.sleep(Math.min(500, due - now));
+                        now = System.nanoTime() / 1_000_000;
+                    }
+
                     if (!doWork.get()) {
 
                         break;
@@ -246,9 +288,7 @@ public class ReplayOutput extends VarRateSensorOutput<ReplaySensor> {
 
                     observation.getResult().setDoubleValue(0, Instant.now().toEpochMilli() / 1000.0);
 
-                    publishOutput(observation);
-
-                    Thread.sleep(avgFrameIntervalMillis);
+                    publishOutput(observation, hasText);
                 }
 
             } catch (InterruptedException e) {
