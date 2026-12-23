@@ -264,8 +264,11 @@ public class MeshtasticSensorTest {
         sensor.posOutput      = new MeshtasticOutputPosition(sensor)  { @Override public void setData(MeshProtos.MeshPacket p, ByteString b) {} };
         sensor.nodeInfoOutput = new MeshtasticOutputNodeInfo(sensor)   { @Override public void setData(MeshProtos.MeshPacket p, ByteString b) {} };
         sensor.genericOutput  = new MeshtasticOutputGeneric(sensor)    { @Override public void setData(MeshProtos.MeshPacket p, ByteString b) {} };
+        sensor.outputs.put(1, sensor.textOutput);
+        sensor.outputs.put(3, sensor.posOutput);
+        sensor.outputs.put(4, sensor.nodeInfoOutput);
 
-        new MeshtasticHandler(sensor).handlePacket(packetWithPortnum(1));
+        sensor.handlePacket(packetWithPortnum(1));
 
         assertTrue("Portnum 1 (TEXT_MESSAGE_APP) must be routed to textOutput", received[0]);
     }
@@ -281,8 +284,11 @@ public class MeshtasticSensorTest {
         };
         sensor.nodeInfoOutput = new MeshtasticOutputNodeInfo(sensor)   { @Override public void setData(MeshProtos.MeshPacket p, ByteString b) {} };
         sensor.genericOutput  = new MeshtasticOutputGeneric(sensor)    { @Override public void setData(MeshProtos.MeshPacket p, ByteString b) {} };
+        sensor.outputs.put(1, sensor.textOutput);
+        sensor.outputs.put(3, sensor.posOutput);
+        sensor.outputs.put(4, sensor.nodeInfoOutput);
 
-        new MeshtasticHandler(sensor).handlePacket(packetWithPortnum(3));
+        sensor.handlePacket(packetWithPortnum(3));
 
         assertTrue("Portnum 3 (POSITION_APP) must be routed to posOutput", received[0]);
     }
@@ -298,8 +304,11 @@ public class MeshtasticSensorTest {
             @Override public void setData(MeshProtos.MeshPacket p, ByteString b) { received[0] = true; }
         };
         sensor.genericOutput  = new MeshtasticOutputGeneric(sensor)    { @Override public void setData(MeshProtos.MeshPacket p, ByteString b) {} };
+        sensor.outputs.put(1, sensor.textOutput);
+        sensor.outputs.put(3, sensor.posOutput);
+        sensor.outputs.put(4, sensor.nodeInfoOutput);
 
-        new MeshtasticHandler(sensor).handlePacket(packetWithPortnum(4));
+        sensor.handlePacket(packetWithPortnum(4));
 
         assertTrue("Portnum 4 (NODEINFO_APP) must be routed to nodeInfoOutput", received[0]);
     }
@@ -315,9 +324,12 @@ public class MeshtasticSensorTest {
         sensor.genericOutput  = new MeshtasticOutputGeneric(sensor)    {
             @Override public void setData(MeshProtos.MeshPacket p, ByteString b) { received[0] = true; }
         };
+        sensor.outputs.put(1, sensor.textOutput);
+        sensor.outputs.put(3, sensor.posOutput);
+        sensor.outputs.put(4, sensor.nodeInfoOutput);
 
         // Portnum 99 is not registered — should fall through to genericOutput
-        new MeshtasticHandler(sensor).handlePacket(packetWithPortnum(99));
+        sensor.handlePacket(packetWithPortnum(99));
 
         assertTrue("An unregistered portnum must be routed to genericOutput", received[0]);
     }
